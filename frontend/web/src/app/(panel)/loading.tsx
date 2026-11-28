@@ -1,0 +1,1 @@
+export default function Loading(){return <div role="status" aria-live="polite" className="space-y-5"><p className="text-sm text-white/65">Loading your workspace…</p><div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">{[1,2,3].map(n=><div key={n} className="skeleton h-28 rounded-2xl bg-white/10"/>)}</div><div className="skeleton h-60 rounded-2xl bg-white/5"/></div>}

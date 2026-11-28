@@ -1,0 +1,21 @@
+# Local credentials and generated state
+.env
+.env.*
+!.env.example
+!.env.nodocker.example
+**/.venv/
+**/.deps/
+**/_tmp/
+**/__pycache__/
+**/*.pyc
+**/node_modules/
+**/.next/
+**/.next-build/
+*.tsbuildinfo
+*.db
+*.db-*
+media/
+tmp_*.png
+celerybeat-schedule*
+.git.saved/
+farewell-wishes/

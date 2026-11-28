@@ -1,0 +1,81 @@
+# Isolated acceptance fixtures only. No .env file, live tokens, shared names or ports.
+x-fixture: &fixture
+  image: ${COMPOSE_PROJECT_NAME:?Specify an isolated fixture project}-backend:verify
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+  environment: &fixture-environment
+    ENV_FILE: /nonexistent/fixture.env
+    ENVIRONMENT: test
+    DATABASE_URL: postgresql+psycopg://fixture:fixture-only-password@postgres:5432/agentic_fixture
+    REDIS_URL: redis://redis:6379/0
+    CELERY_ALWAYS_EAGER: "false"
+    AUTO_MIGRATE: "false"
+    DEV_BACKGROUND_TICKS: "false"
+    ORCHESTRATOR_ENABLED: "false"
+    MEDIA_LOCAL_DIR: /app/media
+    RELEASE_FIXTURE: "1"
+  volumes:
+    - fixture_media:/app/media
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  init: true
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: fixture
+      POSTGRES_PASSWORD: fixture-only-password
+      POSTGRES_DB: agentic_fixture
+    volumes:
+      - fixture_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U fixture -d agentic_fixture"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - fixture_redis:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  migrate:
+    <<: *fixture
+    command: [python, -m, backend.db.migrate]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  api:
+    <<: *fixture
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+  worker:
+    <<: *fixture
+    command: [celery, -A, backend.workers.celery_app.celery_app, worker, -Q, fixture-unused, --concurrency, "1", -l, WARNING]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+  checks:
+    <<: *fixture
+    command: [python, -m, backend.tests.docker_acceptance]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+  restored:
+    <<: *fixture
+    environment:
+      <<: *fixture-environment
+      DATABASE_URL: postgresql+psycopg://fixture:fixture-only-password@postgres:5432/agentic_restore
+    volumes:
+      - restored_media:/app/media
+    command: [python, -m, backend.tests.docker_acceptance, --restored]
+
+volumes:
+  fixture_postgres:
+  fixture_redis:
+  fixture_media:
+  restored_media:

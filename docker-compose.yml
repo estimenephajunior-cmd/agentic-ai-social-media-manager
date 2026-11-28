@@ -1,0 +1,153 @@
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+  env_file:
+    - .env
+  environment: &backend-environment
+    ENVIRONMENT: production
+    DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:?Set a non-default POSTGRES_PASSWORD}@postgres:5432/agentic
+    REDIS_URL: redis://redis:6379/0
+    FACEBOOK_MCP_SERVER_PATH: /app/facebook-mcp-server/server.py
+    FACEBOOK_MCP_PYTHON: python
+    MEDIA_LOCAL_DIR: /app/media
+    AUTO_MIGRATE: "false"
+    BOOTSTRAP_DEMO_USER: "false"
+    CELERY_ALWAYS_EAGER: "false"
+    DEV_BACKGROUND_TICKS: "false"
+    AUTH_COOKIE_SECURE: "true"
+    PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:?Set the shared gateway secret}
+    TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?Set a Fernet token encryption key}
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  init: true
+  volumes:
+    - media_data:/app/media
+  restart: unless-stopped
+  depends_on: &backend-dependencies
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: agentic
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a non-default POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d agentic"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *backend
+    command: ["python", "-m", "backend.db.migrate"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  backend:
+    <<: *backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-/api/backend}
+    environment:
+      API_BASE_URL: http://backend:8000
+      NODE_ENV: production
+      PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:?Set the shared gateway secret}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  worker:
+    <<: *backend
+    command: ["celery", "-A", "backend.workers.celery_app.celery_app", "worker", "-Q", "celery", "--concurrency", "${WORKER_CONCURRENCY:-2}", "-l", "INFO"]
+
+  worker_content:
+    <<: *backend
+    command: ["celery", "-A", "backend.workers.celery_app.celery_app", "worker", "-Q", "content", "--concurrency", "${WORKER_CONCURRENCY:-2}", "-l", "INFO"]
+
+  worker_scheduler:
+    <<: *backend
+    command: ["celery", "-A", "backend.workers.celery_app.celery_app", "worker", "-Q", "scheduler", "--concurrency", "${WORKER_CONCURRENCY:-2}", "-l", "INFO"]
+
+  worker_comments:
+    <<: *backend
+    command: ["celery", "-A", "backend.workers.celery_app.celery_app", "worker", "-Q", "comments", "--concurrency", "${WORKER_CONCURRENCY:-2}", "-l", "INFO"]
+
+  worker_analytics:
+    <<: *backend
+    command: ["celery", "-A", "backend.workers.celery_app.celery_app", "worker", "-Q", "analytics", "--concurrency", "${WORKER_CONCURRENCY:-2}", "-l", "INFO"]
+
+  worker_agent:
+    <<: *backend
+    command: ["celery", "-A", "backend.workers.celery_app.celery_app", "worker", "-Q", "agent", "--concurrency", "${WORKER_CONCURRENCY:-2}", "-l", "INFO"]
+
+  worker_engagement:
+    <<: *backend
+    command: ["celery", "-A", "backend.workers.celery_app.celery_app", "worker", "-Q", "engagement", "--concurrency", "${WORKER_CONCURRENCY:-2}", "-l", "INFO"]
+
+  beat:
+    <<: *backend
+    command: ["celery", "-A", "backend.workers.celery_app.celery_app", "beat", "-l", "INFO", "--schedule", "/app/beat/celerybeat-schedule"]
+    volumes:
+      - media_data:/app/media
+      - beat_data:/app/beat
+
+volumes:
+  postgres_data:
+  redis_data:
+  media_data:
+  beat_data:

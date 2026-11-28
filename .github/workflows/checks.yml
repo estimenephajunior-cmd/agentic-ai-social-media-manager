@@ -1,0 +1,53 @@
+name: Release checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    env:
+      ENV_FILE: /nonexistent/test.env
+      ENVIRONMENT: test
+      DATABASE_URL: "sqlite:///:memory:"
+      CELERY_ALWAYS_EAGER: "true"
+      AUTO_MIGRATE: "false"
+      DEV_BACKGROUND_TICKS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r backend/requirements.txt
+      - run: python -m unittest discover -s backend/tests -p 'test_*.py'
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run: {working-directory: frontend/web}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '24', cache: npm, cache-dependency-path: frontend/web/package-lock.json}
+      - run: npm ci
+      - run: npm run lint
+      - run: npx tsc --noEmit
+      - run: npm run build
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/setup-node@v4
+        with: {node-version: '24'}
+      - run: pip install pip-audit
+      - run: pip-audit --requirement backend/requirements.txt
+      - run: npm ci && npm audit --omit=dev --audit-level=high
+        working-directory: frontend/web
+      - name: Scan committed source for secrets
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/workspace" zricethezav/gitleaks:v8.24.3 dir /workspace --redact --exit-code 1
+  disposable-stack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python scripts/verify-release.py
