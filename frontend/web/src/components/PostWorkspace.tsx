@@ -94,8 +94,11 @@ export function PostWorkspace({
 
   useEffect(() => {
     const request = new AbortController();
-    void refresh(request.signal);
-    return () => request.abort();
+    const kickoff = window.setTimeout(() => void refresh(request.signal), 0);
+    return () => {
+      window.clearTimeout(kickoff);
+      request.abort();
+    };
   }, [refresh, revision]);
 
   const selectPost = useCallback((post: Post) => {

@@ -77,6 +77,24 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual(self.client.post_to_facebook.await_count, 1)
         self.assertEqual(self.stored(post).platform_post_id, "fb-post")
 
+    def test_pausing_stops_scheduled_sends_but_allows_explicit_publish_now(self):
+        self.agent.status = 'paused'
+        self.db.commit()
+        scheduled = self.post(scheduled_time=datetime.now(timezone.utc) - timedelta(minutes=1))
+        manual = self.post()
+        self.assertTrue(publishing.publish_prepared_post(scheduled.id)['skipped'])
+        self.assertEqual(self.stored(scheduled).post_status, 'scheduled')
+        self.assertTrue(publishing.publish_prepared_post(manual.id)['ok'])
+        self.client.post_to_facebook.assert_awaited_once_with(manual.content)
+
+    def test_queued_posts_wait_for_known_bad_credentials_to_be_replaced(self):
+        self.page.credential_issue_at = datetime.now(timezone.utc)
+        self.db.commit()
+        post = self.post()
+        self.assertTrue(publishing.publish_prepared_post(post.id)['skipped'])
+        self.assertEqual(self.stored(post).post_status, 'queued')
+        self.client.post_to_facebook.assert_not_called()
+
     def test_interrupted_send_is_reconciled_even_when_agent_is_paused(self):
         post = self.post(post_status="publishing", publish_started_at=datetime.now(timezone.utc) - timedelta(hours=1))
         self.agent.status = "paused"

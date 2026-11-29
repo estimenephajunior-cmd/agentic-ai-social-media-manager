@@ -163,18 +163,29 @@ def _health_sources(user_id: int):
 
 def _alert_sources(user_id: int):
     now = datetime.now(timezone.utc)
+    publish_deadline = func.coalesce(Post.scheduled_time, Post.approved_at)
     overdue = select(*_columns(literal("overdue:post:") + cast(Post.id, String) + literal(":") + cast(Post.revision, String),
         literal("post"), literal("overdue"), literal("Scheduled post is overdue"),
         literal("This post is more than 15 minutes overdue. Check approval, agent state, and scheduler health."),
-        Post.scheduled_time, Post.id, Agent.name, Page.page_name, Agent.id, Page.id)).select_from(Post).join(Agent, Agent.id == Post.agent_id).join(Page, Page.id == Post.page_id).where(
+        publish_deadline, Post.id, Agent.name, Page.page_name, Agent.id, Page.id)).select_from(Post).join(Agent, Agent.id == Post.agent_id).join(Page, Page.id == Post.page_id).where(
             Agent.user_id == user_id, Page.user_id == user_id, Post.post_status.in_(["scheduled", "queued"]),
-            Post.scheduled_time < now - timedelta(minutes=15))
-    stalled = select(*_columns(literal("stalled:job:") + Job.id, literal("job"), literal("stalled"), literal("Generation queue needs attention"),
-        literal("This request has waited more than 10 minutes. Check the content worker and queue connection."),
-        Job.created_at, Job.id, Agent.name, Page.page_name, Agent.id, Page.id)).select_from(Job).outerjoin(
+            publish_deadline < now - timedelta(minutes=15))
+    job_running = Job.status == "running"
+    started_at = func.coalesce(Job.started_at, Job.created_at)
+    job_alert_key = case((job_running, "delayed:job:"), else_="stalled:job:") + Job.id
+    job_alert_label = case((job_running, "Generation is past its execution deadline"), else_="Generation queue needs attention")
+    job_alert_detail = case(
+        (job_running, "The worker has not reported a result. Check worker recovery before starting another request."),
+        else_="This request has waited more than 10 minutes. Check the content worker and queue connection.",
+    )
+    stalled = select(*_columns(job_alert_key, literal("job"), literal("stalled"), job_alert_label,
+        job_alert_detail, started_at, Job.id, Agent.name, Page.page_name, Agent.id, Page.id)).select_from(Job).outerjoin(
             Agent, and_(Agent.id == Job.payload["agent_id"].as_integer(), Agent.user_id == user_id)).outerjoin(
             Page, and_(Page.id == Agent.page_id, Page.user_id == user_id)).where(
-                Job.user_id == user_id, Job.status == "queued", Job.created_at < now - timedelta(minutes=10))
+                Job.user_id == user_id, or_(
+                    and_(Job.status == "queued", Job.created_at < now - timedelta(minutes=10)),
+                    and_(job_running, started_at < now - timedelta(minutes=12)),
+                ))
     return [_post_source(user_id, alerts=True), _reply_source(user_id, alerts=True), _job_source(user_id, alerts=True), overdue, stalled, *_health_sources(user_id)]
 
 

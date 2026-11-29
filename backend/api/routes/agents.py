@@ -180,8 +180,10 @@ def update_agent(agent_id: int, payload: AgentUpdateRequest, db: Session = Depen
         from backend.models.user import User
         owner = db.get(User, agent.user_id)
         page = db.get(Page, agent.page_id)
-        if not owner or owner.daily_text_limit <= 0 or not page or page.platform != 'facebook':
+        if not owner or owner.daily_text_limit <= 0 or not page or page.platform != 'facebook' or page.credential_issue_at:
             raise HTTPException(400, "Complete Page connection and daily generation limits before starting")
+        if not any((settings.openai_api_key, settings.anthropic_api_key, settings.gemini_api_key)):
+            raise HTTPException(409, 'Configure a text generation provider before starting the agent')
     data = payload.model_dump(exclude_unset=True)
     if 'posting_schedule' in data and 'timezone' not in data['posting_schedule']:
         data['posting_schedule']['timezone_mode'] = 'account'

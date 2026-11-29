@@ -12,7 +12,7 @@ type ConnectedPage = { id: number; page_id: string; page_name?: string | null };
 
 function connectionError(cause: unknown, fallback: string, token: string) {
   if (!(cause instanceof Error)) return fallback;
-  const payload = cause.message.match(/^API \d+: (.*)$/s)?.[1];
+  const payload = cause.message.match(/^API \d+: ([\s\S]*)$/)?.[1];
   if (!payload) return fallback;
   try {
     const { detail } = JSON.parse(payload) as { detail?: unknown };

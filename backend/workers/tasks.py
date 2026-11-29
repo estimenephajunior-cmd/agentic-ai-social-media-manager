@@ -186,7 +186,9 @@ def ensure_scheduled_queue(*, horizon_hours: int = 36, buffer_posts: int = 5, ag
             Post.error_message: "Generation reservation expired; a later tick will generate upcoming slots",
         }, synchronize_session=False)
         db.commit()
-        agents_q = db.query(Agent).join(Page, Page.id == Agent.page_id).filter(Agent.status == "active", Page.platform == 'facebook', Page.user_id == Agent.user_id)
+        agents_q = db.query(Agent).join(Page, Page.id == Agent.page_id).filter(
+            Agent.status == "active", Page.platform == 'facebook', Page.user_id == Agent.user_id, Page.credential_issue_at.is_(None)
+        )
         if agent_id is not None:
             agents_q = agents_q.filter(Agent.id == agent_id)
         if user_id is not None:

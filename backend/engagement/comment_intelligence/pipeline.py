@@ -389,7 +389,7 @@ def run_comment_pipeline_for_agent(*, agent_id: int, max_posts: int = 10) -> Com
         recover_interrupted_replies(db, user_id=agent.user_id)
 
         page = db.get(Page, agent.page_id)
-        if not page:
+        if not page or page.credential_issue_at:
             return CommentPipelineResult(0, 0, 0, 0)
 
         # Sync some recent page posts into our DB so auto-replies can work on "external" posts too.

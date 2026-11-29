@@ -95,13 +95,21 @@ class OperationsTests(unittest.TestCase):
     def test_confirmed_credential_failure_is_deduplicated_and_older_token_rejection_is_ignored(self):
         response = Mock(status_code=400)
         response.json.return_value = {"error": {"code": 190, "error_subcode": 463, "message": "fixture private provider details"}}
-        for _ in range(2):
-            with self.assertRaises(FacebookCredentialError):
-                _decode_graph_write(response, 1, "fixture-encrypted-1")
+        transient = Mock(status_code=503)
+        with self.assertRaisesRegex(RuntimeError, "could not be confirmed"):
+            _decode_graph_write(transient, 1, "fixture-encrypted-1")
+        self.assertEqual(self.client.get("/operations/alerts?kind=credential", headers=self.one).json()["items"], [])
+        with self.assertRaises(FacebookCredentialError):
+            _decode_graph_write(response, 1, "fixture-encrypted-1")
         result = self.client.get("/operations/alerts?kind=credential&page_id=1", headers=self.one)
         self.assertEqual(len(result.json()["items"]), 1)
         self.assertNotIn("fixture private provider details", result.text)
         self.assertEqual(self.client.get("/operations/alerts?kind=credential", headers=self.two).json()["items"], [])
+        alert_id = result.json()["items"][0]["id"]
+        self.assertEqual(self.client.post(f"/operations/alerts/{alert_id}/acknowledge", headers=self.one).status_code, 200)
+        with self.assertRaises(FacebookCredentialError):
+            _decode_graph_write(response, 1, "fixture-encrypted-1")
+        self.assertEqual(self.client.get("/operations/alerts?kind=credential&unacknowledged_only=true", headers=self.one).json()["items"], [])
         with self.sessions() as db:
             page = db.get(Page, 1)
             page.access_token = "fixture-new-encrypted-token"

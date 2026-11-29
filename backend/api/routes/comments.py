@@ -189,6 +189,8 @@ def approve_reply(comment_internal_id: int, payload: ApproveReplyRequest, db: Se
     page = db.get(Page, post.page_id)
     if not page:
         raise HTTPException(status_code=400, detail="Page not found for post")
+    if page.credential_issue_at:
+        raise HTTPException(409, 'Reconnect the Facebook Page before sending a reply')
 
     try:
         sent = publish_comment_reply(db=db, agent=agent, page=page, post=post, comment=c, text=reply_text, manual=True, replace=payload.replace)

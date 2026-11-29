@@ -118,7 +118,8 @@ export function StudioClient({ agents, pages, accountZone, onCreated }: Props) {
   const [media, setMedia] = useState<MediaAssetResponse | null>(null);
   const [carouselMedia, setCarouselMedia] = useState<MediaAssetResponse[]>([]);
   const [quoteTemplate, setQuoteTemplate] = useState<string>("auto");
-  const [quoteText, setQuoteText] = useState<string>("");
+  const [quoteOverride, setQuoteText] = useState<string | null>(null);
+  const quoteText = quoteOverride ?? draft.trim();
   const [quoteAttribution, setQuoteAttribution] = useState<string>("");
   const [quoteBackgroundPrompt, setQuoteBackgroundPrompt] = useState<string>("");
   const [alsoShareToStory, setAlsoShareToStory] = useState(false);
@@ -141,14 +142,6 @@ export function StudioClient({ agents, pages, accountZone, onCreated }: Props) {
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [unsaved]);
-
-  // Keep the image text seeded from the generated quote/draft, but don't overwrite user edits.
-  useEffect(() => {
-    if (!quoteText.trim() && draft.trim()) {
-      setQuoteText(draft.trim());
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft]);
 
   async function generate() {
     if (!topic.trim() || !agentId) return;

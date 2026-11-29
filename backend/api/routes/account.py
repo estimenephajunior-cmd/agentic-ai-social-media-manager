@@ -108,7 +108,7 @@ def change_password(payload: PasswordRequest, request: Request, response: Respon
     secure = app_settings.auth_cookie_secure
     if secure is None:
         secure = app_settings.environment.lower() not in {'local', 'development', 'test'}
-    response.set_cookie(COOKIE_NAME, token, max_age=remaining, httponly=True, secure=secure, samesite='lax', path='/')
+    response.set_cookie(key=COOKIE_NAME, value=token, max_age=remaining, httponly=True, secure=secure, samesite='lax', path='/')
     return {'ok': True}
 
 

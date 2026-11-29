@@ -29,7 +29,8 @@ const eventTypes = {
   post: "Post delivery", reply: "Comment reply", reply_attempt: "Reply attempt", job: "Generation job",
   action: "Agent action", security: "Account security", credential: "Page connection", worker: "Worker health",
 };
-const statuses = ["draft", "pending", "review", "scheduled", "queued", "running", "publishing", "sending", "published", "replied", "succeeded", "completed", "failed", "uncertain", "overdue", "stalled", "stale", "reconnect", "canceled", "recorded"];
+const statuses = ["draft", "pending", "review", "scheduled", "queued", "running", "publishing", "sending", "published", "replied", "succeeded", "completed", "failed", "uncertain", "overdue", "stalled", "stale", "reconnect", "canceled", "skipped", "reconciled", "recorded"];
+const postStatuses = ["draft", "scheduled", "queued", "publishing", "published", "failed", "uncertain", "canceled"];
 const pageSize = 30;
 
 function destination(entry: Entry) {
@@ -77,6 +78,7 @@ export function ActivityClient({ zone }: { zone: string }) {
   const [offset, setOffset] = useState(0);
   const [from, setFrom] = useState("");
   const [through, setThrough] = useState("");
+  const [reportStatus, setReportStatus] = useState("");
   const [exporting, setExporting] = useState(false);
   const [acknowledging, setAcknowledging] = useState<string | null>(null);
   const request = useRef<AbortController>(null);
@@ -121,12 +123,13 @@ export function ActivityClient({ zone }: { zone: string }) {
   }, [activityQuery, offset, scopeQuery]);
 
   useEffect(() => {
-    void load();
+    const kickoff = window.setTimeout(() => void load(), 0);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void load();
     }, 15000);
     return () => {
       request.current?.abort();
+      window.clearTimeout(kickoff);
       window.clearInterval(timer);
     };
   }, [load]);
@@ -151,6 +154,7 @@ export function ActivityClient({ zone }: { zone: string }) {
     try {
       const params = new URLSearchParams(dateRange(from, through, zone));
       for (const [key, value] of new URLSearchParams(scopeQuery)) params.set(key, value);
+      if (reportStatus) params.set("status", reportStatus);
       params.set("include_metadata", "true");
       const response = await fetch("/api/backend/operations/export.csv?" + params, { cache: "no-store" });
       if (!response.ok) {
@@ -285,6 +289,12 @@ export function ActivityClient({ zone }: { zone: string }) {
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="text-sm">From date<input className="field mt-1" type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
           <label className="text-sm">Through date<input className="field mt-1" type="date" value={through} onChange={(event) => setThrough(event.target.value)} /></label>
+          <label className="text-sm">Report post status
+            <select className="field mt-1" value={reportStatus} onChange={(event) => setReportStatus(event.target.value)}>
+              <option value="">All post statuses</option>
+              {postStatuses.map((status) => <option key={status} value={status}>{status}</option>)}
+            </select>
+          </label>
         </div>
         <button className="action action-primary" disabled={exporting}>{exporting ? "Preparing CSV…" : "Download CSV"}</button>
       </form>

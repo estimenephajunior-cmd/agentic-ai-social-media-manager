@@ -43,7 +43,11 @@ def dispatch_due_posts(*, user_id: int | None = None) -> dict:
         all_posts = db.query(Post).join(Agent)
         if user_id is not None:
             all_posts = all_posts.filter(Agent.user_id == user_id)
-        q = all_posts.filter(Agent.status == "active")
+        manual_now = (Post.post_status == 'queued') & Post.scheduled_time.is_(None)
+        q = all_posts.join(Page, Page.id == Post.page_id).filter(
+            Page.credential_issue_at.is_(None),
+            or_(Agent.status == 'active', (Agent.status == 'paused') & manual_now),
+        )
         # An interrupted worker may have published externally. Flag for review,
         # rather than send the post again and risk a duplicate.
         stale_ids = [p.id for p in all_posts.filter(Post.post_status == "publishing", Post.publish_started_at < now - timedelta(minutes=30)).all()]
@@ -87,6 +91,12 @@ def publish_prepared_post(post_id: int) -> dict:
         post = db.get(Post, post_id)
         agent = db.get(Agent, post.agent_id)
         page = db.get(Page, post.page_id)
+        if page and page.credential_issue_at:
+            post.post_status = 'queued'
+            post.publish_started_at = None
+            post.error_message = 'Reconnect this Page before publishing.'
+            db.commit()
+            return {'ok': True, 'skipped': True, 'reason': 'Reconnect Page'}
         issues = validate_post(text=post.content or "", guardrails=agent.guardrails or {}) if agent else ["missing agent"]
         try:
             max_chars = max(1, min(63206, int((agent.guardrails or {}).get("max_chars", 63206)))) if agent else 63206
@@ -94,7 +104,12 @@ def publish_prepared_post(post_id: int) -> dict:
             max_chars = 63206
         if len(post.content or "") > max_chars:
             issues.append("content_too_long")
-        if not agent or agent.status != "active" or not page or agent.user_id != page.user_id or agent.page_id != page.id or page.platform != "facebook" or issues or not (post.content or "").strip():
+        if agent and agent.status == 'paused' and post.scheduled_time is not None:
+            post.post_status = 'scheduled'
+            post.publish_started_at = None
+            db.commit()
+            return {'ok': True, 'skipped': True, 'reason': 'Scheduled publishing is paused'}
+        if not agent or agent.status not in {'active', 'paused'} or not page or agent.user_id != page.user_id or agent.page_id != page.id or page.platform != "facebook" or issues or not (post.content or "").strip():
             post.post_status = "failed"
             post.error_message = "Publishing blocked: inactive agent, invalid page, empty content or guardrails"
             db.commit()

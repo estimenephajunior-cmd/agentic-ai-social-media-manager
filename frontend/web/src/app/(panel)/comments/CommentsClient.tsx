@@ -170,8 +170,11 @@ export function CommentsClient({ zone, initialStatus }: { zone: string; initialS
 
   useEffect(() => {
     const request = new AbortController();
-    void refresh(request.signal);
-    return () => request.abort();
+    const kickoff = window.setTimeout(() => void refresh(request.signal), 0);
+    return () => {
+      window.clearTimeout(kickoff);
+      request.abort();
+    };
   }, [refresh]);
 
   return (

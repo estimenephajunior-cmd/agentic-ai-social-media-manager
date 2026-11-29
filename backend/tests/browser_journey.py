@@ -207,6 +207,7 @@ def workflow(browser, base: str, state: dict) -> None:
 
         visit(page, base, "/agents/new", "Agent Builder")
         page.get_by_label(re.compile(r"^Agent name$", re.I)).fill("Browser fixture agent")
+        expect(page.get_by_label("Page Connected")).to_have_value("2")
         with page.expect_response(lambda response: response.url.endswith("/api/backend/agents") and response.request.method == "POST") as created:
             page.get_by_role("button", name=re.compile(r"^Create agent$", re.I)).click()
         assert created.value.ok, f"Agent creation returned HTTP {created.value.status}"

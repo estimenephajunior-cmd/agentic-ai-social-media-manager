@@ -65,12 +65,7 @@ def generate_draft(payload: DraftGenerateRequest, db: Session = Depends(get_db))
         raise HTTPException(status_code=400, detail="Agent page not found")
 
     engine = ContentGenerationEngine()
-    draft = Draft(agent_id=agent.id, page_id=page.id, topic=payload.topic, content_type=payload.content_type, status="pending", guardrails_report={})
-    db.add(draft)
-    db.commit()
-    db.refresh(draft)
-
-    variants: list[DraftVariant] = []
+    prepared: list[str] = []
     issues_agg: list[str] = []
     for i in range(int(payload.variants or 1)):
         req = ContentRequest(
@@ -87,11 +82,15 @@ def generate_draft(payload: DraftGenerateRequest, db: Session = Depends(get_db))
         if issues:
             issues_agg.extend(issues)
 
-        v = DraftVariant(draft_id=draft.id, variant_index=i, content=text, media_url=None, media_kind=None)
-        db.add(v)
-        variants.append(v)
+        prepared.append(text)
 
-    draft.guardrails_report = {"issues": sorted(set(issues_agg))}
+    # Save the draft and all variants together after generation succeeds.
+    draft = Draft(agent_id=agent.id, page_id=page.id, topic=payload.topic, content_type=payload.content_type,
+                  status="pending", guardrails_report={"issues": sorted(set(issues_agg))})
+    db.add(draft)
+    db.flush()
+    variants = [DraftVariant(draft_id=draft.id, variant_index=index, content=text) for index, text in enumerate(prepared)]
+    db.add_all(variants)
     db.commit()
     for v in variants:
         db.refresh(v)
@@ -120,17 +119,24 @@ def generate_draft(payload: DraftGenerateRequest, db: Session = Depends(get_db))
 
 
 @router.get("", response_model=list[DraftResponse])
-def list_drafts(agent_id: int | None = None, status: str | None = None, limit: int = 50, db: Session = Depends(get_db)) -> list[DraftResponse]:
+def list_drafts(agent_id: int | None = None, status: str | None = None, limit: int = 50, offset: int = 0, db: Session = Depends(get_db)) -> list[DraftResponse]:
+    if not 1 <= limit <= 200 or not 0 <= offset <= 100000:
+        raise HTTPException(422, 'Invalid pagination')
     q = db.query(Draft)
     if agent_id is not None:
         q = q.filter(Draft.agent_id == agent_id)
     if status is not None:
         q = q.filter(Draft.status == status)
-    drafts = q.order_by(Draft.id.desc()).limit(min(limit, 200)).all()
+    drafts = q.order_by(Draft.id.desc()).offset(offset).limit(limit).all()
+    variants: dict[int, list[DraftVariant]] = {}
+    if drafts:
+        rows = db.query(DraftVariant).filter(DraftVariant.draft_id.in_([draft.id for draft in drafts])).order_by(DraftVariant.variant_index.asc()).all()
+        for row in rows:
+            variants.setdefault(row.draft_id, []).append(row)
 
     out: list[DraftResponse] = []
     for d in drafts:
-        vars_ = db.query(DraftVariant).filter(DraftVariant.draft_id == d.id).order_by(DraftVariant.variant_index.asc()).all()
+        vars_ = variants.get(d.id, [])
         out.append(
             DraftResponse(
                 id=d.id,

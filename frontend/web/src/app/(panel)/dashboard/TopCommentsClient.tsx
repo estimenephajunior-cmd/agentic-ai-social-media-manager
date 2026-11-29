@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { apiGetJson, apiPostJson } from "@/lib/api";
 
@@ -23,13 +23,15 @@ export function TopCommentsClient(props: { userId: number }) {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  async function refresh() {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setErr(null);
     try {
-      const res = await apiGetJson<{ rows: Row[] }>(`/dashboard/top-comments?user_id=${props.userId}&limit=15`);
+      const res = await apiGetJson<{ rows: Row[] }>(`/dashboard/top-comments?user_id=${props.userId}&limit=15`, { signal });
+      if (signal?.aborted) return;
       setRows(res.rows || []);
     } catch (e: unknown) {
+      if (signal?.aborted) return;
       const msg =
         e && typeof e === "object" && "message" in e
           ? String((e as { message: unknown }).message)
@@ -37,14 +39,18 @@ export function TopCommentsClient(props: { userId: number }) {
       setErr(msg || "Failed to load top comments");
       setRows([]);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
-  }
+  }, [props.userId]);
 
   useEffect(() => {
-    void refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const request = new AbortController();
+    const kickoff = window.setTimeout(() => void refresh(request.signal), 0);
+    return () => {
+      window.clearTimeout(kickoff);
+      request.abort();
+    };
+  }, [refresh]);
 
   async function pin(id: number, pinned: boolean) {
     setErr(null);
@@ -66,7 +72,7 @@ export function TopCommentsClient(props: { userId: number }) {
         <div className="text-sm text-white/70">Top Comments (pin from dashboard)</div>
         <button
           type="button"
-          onClick={refresh}
+          onClick={() => void refresh()}
           disabled={loading}
           className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/75 hover:bg-white/10 disabled:opacity-60"
         >

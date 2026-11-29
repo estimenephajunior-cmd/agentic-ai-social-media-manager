@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { apiDeleteJson, apiGetJson, apiPostJson } from "@/lib/api";
 
@@ -49,18 +49,20 @@ export function TopicsClient() {
     };
   }, [userId]);
 
-  async function refresh() {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     if (!agentId) return;
     setLoading(true);
     setErr(null);
     try {
       const [s, t] = await Promise.all([
-        apiGetJson<TopicSource[]>(`/topics/sources?agent_id=${agentId}`),
-        apiGetJson<Topic[]>(`/topics?agent_id=${agentId}&limit=120`),
+        apiGetJson<TopicSource[]>(`/topics/sources?agent_id=${agentId}`, { signal }),
+        apiGetJson<Topic[]>(`/topics?agent_id=${agentId}&limit=120`, { signal }),
       ]);
+      if (signal?.aborted) return;
       setSources(s);
       setTopics(t);
     } catch (e: unknown) {
+      if (signal?.aborted) return;
       const msg =
         e && typeof e === "object" && "message" in e
           ? String((e as { message: unknown }).message)
@@ -69,14 +71,18 @@ export function TopicsClient() {
       setSources([]);
       setTopics([]);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
-  }
+  }, [agentId]);
 
   useEffect(() => {
-    void refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentId]);
+    const request = new AbortController();
+    const kickoff = window.setTimeout(() => void refresh(request.signal), 0);
+    return () => {
+      window.clearTimeout(kickoff);
+      request.abort();
+    };
+  }, [refresh]);
 
   const visibleTopics = useMemo(() => topics.slice(0, 120), [topics]);
   const selectedCount = useMemo(
@@ -312,7 +318,7 @@ export function TopicsClient() {
               <div className="text-xs text-white/60">Sources ({sources.length})</div>
               <button
                 type="button"
-                onClick={refresh}
+                onClick={() => void refresh()}
                 disabled={loading || !agentId}
                 className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-white/75 hover:bg-white/10 disabled:opacity-60"
               >

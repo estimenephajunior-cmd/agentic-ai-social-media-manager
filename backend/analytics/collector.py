@@ -43,7 +43,7 @@ def collect_page_fans(*, db: Session, user_id: int | None = None) -> int:
     pages = q.all()
     sampled = 0
     for page in pages:
-        if page.platform != "facebook":
+        if page.platform != "facebook" or page.credential_issue_at:
             continue
 
         async def _fans() -> dict[str, int]:
@@ -90,7 +90,7 @@ def collect_post_metrics(*, db: Session, lookback_days: int = 7, limit: int = 50
         if not post.platform_post_id:
             continue
         page = db.get(Page, post.page_id)
-        if not page or page.platform != "facebook":
+        if not page or page.platform != "facebook" or page.credential_issue_at:
             continue
 
         async def _metrics() -> dict[str, Any]:
@@ -124,10 +124,12 @@ def collect_post_metrics(*, db: Session, lookback_days: int = 7, limit: int = 50
         impressions = None
         imp_raw = m.get("impressions")
         if isinstance(imp_raw, dict) and "data" in imp_raw:
-            for item in imp_raw.get("data", []):
-                if item.get("name") != "post_impressions":
+            for item in imp_raw.get("data") or []:
+                if not isinstance(item, dict) or item.get("name") != "post_impressions":
                     continue
-                val = (item.get("values") or [{}])[0].get("value")
+                values = item.get('values')
+                first = values[0] if isinstance(values, list) and values else None
+                val = first.get('value') if isinstance(first, dict) else None
                 if type(val) is int and val >= 0:
                     impressions = val
                 break
