@@ -76,23 +76,22 @@ def compute_next_slots(
 
     slots: list[datetime] = []
     start_date = now_local.date()
-    end_local = now_local + timedelta(hours=horizon_hours)
+    deadline = now_utc + timedelta(hours=horizon_hours)
+    end_date = deadline.astimezone(tz).date()
 
     # Iterate day by day and emit times.
     d = start_date
-    while True:
+    while d <= end_date:
         for t in local_times:
-            candidate_local = datetime(d.year, d.month, d.day, t.hour, t.minute, tzinfo=tz)
-            if candidate_local <= now_local:
+            wall_time = datetime.combine(d, t)
+            candidate = wall_time.replace(tzinfo=tz, fold=0).astimezone(timezone.utc)
+            # A time that disappears when the clock advances is skipped. When
+            # the clock repeats an hour, use its first occurrence once.
+            if candidate.astimezone(tz).replace(tzinfo=None) != wall_time:
                 continue
-            if candidate_local > end_local:
-                continue
-            slots.append(candidate_local.astimezone(timezone.utc))
-        if datetime(d.year, d.month, d.day, 0, 0, tzinfo=tz) > end_local:
-            break
-        d = (datetime(d.year, d.month, d.day, tzinfo=tz) + timedelta(days=1)).date()
-        if datetime(d.year, d.month, d.day, 0, 0, tzinfo=tz) > end_local:
-            break
+            if now_utc < candidate <= deadline:
+                slots.append(candidate)
+        d += timedelta(days=1)
 
-    return sorted(slots)
+    return sorted(set(slots))
 

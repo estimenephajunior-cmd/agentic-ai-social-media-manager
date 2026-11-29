@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import func
@@ -15,6 +16,7 @@ from backend.models.post import Post
 from backend.models.topic import Topic
 from backend.models.topic_source import TopicSource
 from backend.models.draft import Draft
+from backend.models.user import User
 
 router = APIRouter()
 
@@ -28,7 +30,9 @@ def overview(user_id: int, days: int = 30, db: Session = Depends(get_db)) -> dic
     active_agents = db.query(Agent).filter(Agent.user_id == user_id).filter(Agent.status == "active").count()
 
     now = datetime.now(timezone.utc)
-    start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    user = db.get(User, user_id)
+    local_now = now.astimezone(ZoneInfo(user.timezone)) if user else now
+    start_of_day = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
     posts_published_today = (
         db.query(Post)
@@ -84,7 +88,7 @@ def overview(user_id: int, days: int = 30, db: Session = Depends(get_db)) -> dic
         .join(Post, Post.id == Comment.post_id)
         .join(Agent, Agent.id == Post.agent_id)
         .filter(Agent.user_id == user_id)
-        .filter(Comment.reply_status == "pending")
+        .filter(Comment.reply_status.in_(["pending", "review"]))
         .scalar()
         or 0
     )
@@ -127,6 +131,7 @@ def overview(user_id: int, days: int = 30, db: Session = Depends(get_db)) -> dic
     # Follower growth series: for MVP, pick the first page for this user.
     page = db.query(Page).filter(Page.user_id == user_id).order_by(Page.id.asc()).first()
     follower_series = follower_growth_over_time(db=db, page_id=page.id, days=days) if page else []
+    measured_followers = follower_growth_over_time(db=db, page_id=page.id, days=days, followers=True) if page else []
 
     return {
         "user_id": user_id,
@@ -143,6 +148,7 @@ def overview(user_id: int, days: int = 30, db: Session = Depends(get_db)) -> dic
         "pending_post_approvals": int(pending_post_approvals),
         "pending_drafts": int(pending_drafts),
         "follower_growth": follower_series,
+        "followers_series": measured_followers,
     }
 
 

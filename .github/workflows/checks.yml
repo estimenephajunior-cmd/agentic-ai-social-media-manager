@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - run: pip install -r backend/requirements.txt
+      - run: pip install -r backend/requirements.lock
       - run: python -m unittest discover -s backend/tests -p 'test_*.py'
   frontend:
     runs-on: ubuntu-latest
@@ -26,10 +26,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: {node-version: '24', cache: npm, cache-dependency-path: frontend/web/package-lock.json}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
       - run: npm ci
       - run: npm run lint
       - run: npx tsc --noEmit
       - run: npm run build
+      - name: Verify authenticated production browser workflows
+        working-directory: .
+        run: |
+          pip install -r backend/requirements.lock
+          python -m playwright install --with-deps chromium
+          python -m backend.tests.browser_smoke
   security:
     runs-on: ubuntu-latest
     steps:
@@ -39,11 +47,11 @@ jobs:
       - uses: actions/setup-node@v4
         with: {node-version: '24'}
       - run: pip install pip-audit
-      - run: pip-audit --requirement backend/requirements.txt
+      - run: pip-audit --no-deps --disable-pip --requirement backend/requirements.lock
+      - name: Scan committed source for secrets
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/workspace:ro" zricethezav/gitleaks:v8.24.3 dir /workspace --redact --exit-code 1
       - run: npm ci && npm audit --omit=dev --audit-level=high
         working-directory: frontend/web
-      - name: Scan committed source for secrets
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/workspace" zricethezav/gitleaks:v8.24.3 dir /workspace --redact --exit-code 1
   disposable-stack:
     runs-on: ubuntu-latest
     steps:

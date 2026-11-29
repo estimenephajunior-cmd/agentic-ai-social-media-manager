@@ -1,4 +1,4 @@
-"""Encrypt legacy page tokens or rotate to TOKEN_ENCRYPTION_KEY atomically.
+"""Encrypt legacy page tokens or rotate stored credentials atomically.
 
 python -m backend.security.migrate_tokens --encrypt-legacy
 For rotation also set PREVIOUS_TOKEN_ENCRYPTION_KEY in the process environment.
@@ -11,6 +11,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from backend.db.session import SessionLocal
 from backend.models.page import Page
+from backend.models.user import User
 from backend.security.crypto import _fernet
 
 
@@ -39,8 +40,28 @@ def main() -> None:
             converted.append((row, current.encrypt(plaintext).decode()))
         for row, encrypted in converted:
             row.access_token = encrypted
+        rotated_authenticators = 0
+        if previous_raw:
+            users = db.query(User).filter((User.totp_secret.is_not(None)) | (User.totp_pending_secret.is_not(None))).with_for_update().all()
+            for user in users:
+                for field in ('totp_secret', 'totp_pending_secret'):
+                    value = getattr(user, field)
+                    if not value:
+                        continue
+                    try:
+                        plaintext = previous.decrypt(value.encode())
+                    except InvalidToken:
+                        try:
+                            current.decrypt(value.encode())
+                            continue
+                        except InvalidToken:
+                            raise RuntimeError(f'Cannot decrypt authenticator for account {user.id}; no credentials changed') from None
+                    setattr(user, field, current.encrypt(plaintext).decode())
+                    rotated_authenticators += 1
         db.commit()
     print(f"Migrated {len(converted)} page tokens. Disable ALLOW_LEGACY_PLAINTEXT_TOKENS after verification.")
+    if previous_raw:
+        print(f'Rotated {rotated_authenticators} authenticator records.')
 
 
 if __name__ == "__main__":

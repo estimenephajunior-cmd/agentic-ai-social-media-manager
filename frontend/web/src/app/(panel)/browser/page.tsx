@@ -3,7 +3,9 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { TopBar } from "@/components/TopBar";
-import { apiBaseUrl, apiGetJson, apiPostJson } from "@/lib/api";
+import { mediaPreviewUrl, apiGetJson } from "@/lib/api";
+import { runJob, type Job } from "@/lib/jobs";
+import { JobNotice } from "@/components/JobNotice";
 
 type AgentRow = { id: number; name: string; page_id: number };
 
@@ -13,13 +15,6 @@ type CaptureResponse = {
   media_url: string;
   rel_path: string;
 };
-
-function toAbsoluteUrl(maybeUrl: string) {
-  if (!maybeUrl) return "";
-  if (maybeUrl.startsWith("http://") || maybeUrl.startsWith("https://")) return maybeUrl;
-  if (maybeUrl.startsWith("/")) return `${apiBaseUrl()}${maybeUrl}`;
-  return maybeUrl;
-}
 
 export default function BrowserCapturePage() {
   const userId = Number(process.env.NEXT_PUBLIC_DEMO_USER_ID || 1);
@@ -31,6 +26,7 @@ export default function BrowserCapturePage() {
   const [loading, setLoading] = useState(false);
   const [out, setOut] = useState<CaptureResponse | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [job, setJob] = useState<Job | null>(null);
 
   const selectedAgent = useMemo(() => {
     const id = Number(agentId);
@@ -69,11 +65,11 @@ export default function BrowserCapturePage() {
     }
     setLoading(true);
     try {
-      const res = await apiPostJson<CaptureResponse>("/browser/capture", {
+      const res = await runJob<CaptureResponse>("browser", {
         agent_id: Number(agentId),
         url: url.trim(),
         full_page: fullPage,
-      });
+      }, setJob);
       setOut(res);
     } catch (e: unknown) {
       const msg =
@@ -133,7 +129,7 @@ export default function BrowserCapturePage() {
               Full page screenshot
             </label>
 
-            {err ? <div className="text-xs text-rose-200">{err}</div> : null}
+            {err ? <div role="alert" className="text-sm text-rose-200">{err}</div> : null}
 
             <button
               type="button"
@@ -148,10 +144,7 @@ export default function BrowserCapturePage() {
               {loading ? "Capturing..." : "Capture Screenshot"}
             </button>
 
-            <div className="rounded-xl border border-white/10 bg-black/20 p-3 text-xs text-white/65">
-              This uses Playwright to navigate and screenshot URLs for previews/audits. It does not automate likes,
-              follows, or comments.
-            </div>
+            <JobNotice job={job} />
           </div>
         </div>
 
@@ -165,7 +158,7 @@ export default function BrowserCapturePage() {
                 </div>
                 <div className="truncate text-xs text-white/60">{out.url}</div>
                 <a
-                  href={toAbsoluteUrl(out.media_url)}
+                  href={mediaPreviewUrl(out.media_url)}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center justify-center rounded-xl border border-white/10 bg-white/5 px-4 py-2 text-sm font-medium transition hover:bg-white/10"
@@ -174,7 +167,7 @@ export default function BrowserCapturePage() {
                 </a>
                 <div className="overflow-hidden rounded-xl border border-white/10 bg-black/30">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={toAbsoluteUrl(out.media_url)} alt="Capture" className="h-auto w-full" />
+                  <img src={mediaPreviewUrl(out.media_url)} alt="Capture" className="h-auto w-full" />
                 </div>
               </div>
             ) : (

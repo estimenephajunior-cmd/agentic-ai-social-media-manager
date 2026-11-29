@@ -8,7 +8,8 @@ import {MediaPreview} from "@/components/MediaPreview";
 import {localInputToUtc} from "@/lib/display-time";
 import Link from "next/link";
 
-import { apiBaseUrl, apiGetJson, apiPostJson } from "@/lib/api";
+import { mediaPreviewUrl, apiPostJson } from "@/lib/api";
+import type { WorkspaceAgent, WorkspacePage } from "@/lib/workspace";
 
 type ContentType =
   | "text_post"
@@ -19,9 +20,6 @@ type ContentType =
   | "quote_image"
   | "carousel_post"
   | "reel_script";
-
-type AgentRow = { id: number; name: string; page_id: number; tone?: string | null; writing_style?: string | null; story_enabled?: boolean; story_share_all_posts?: boolean };
-type PageRow = { id: number; page_id: string; platform: string; page_name?: string | null };
 
 type ContentGenerateResponse = {
   agent_id: number;
@@ -52,13 +50,6 @@ type PostResponse = {
   scheduled_time?: string | null;
   published_time?: string | null;
 };
-
-function toAbsoluteUrl(maybeUrl: string | null | undefined) {
-  if (!maybeUrl) return null;
-  if (maybeUrl.startsWith("http://") || maybeUrl.startsWith("https://")) return maybeUrl;
-  if (maybeUrl.startsWith("/")) return `${apiBaseUrl()}${maybeUrl}`;
-  return maybeUrl;
-}
 
 function joinHashtags(raw: unknown) {
   const tags = Array.isArray(raw) ? raw : [];
@@ -108,19 +99,15 @@ function composeDraft(res: ContentGenerateResponse) {
   return JSON.stringify(out, null, 2);
 }
 
-export function StudioClient() {
-  const userId = Number(process.env.NEXT_PUBLIC_DEMO_USER_ID || 1);
+type Props = { agents: WorkspaceAgent[]; pages: WorkspacePage[]; accountZone: string; onCreated: () => void };
+
+export function StudioClient({ agents, pages, accountZone, onCreated }: Props) {
   const [job,setJob]=useState<Job|null>(null);
-  const [timezone,setTimezone]=useState("America/New_York");
-  const createKey=useRef<string|null>(null);
-  const storyKey=useRef<string|null>(null);
-  const [agents, setAgents] = useState<AgentRow[]>([]);
-  const [pages, setPages] = useState<PageRow[]>([]);
+  const createKeys = useRef(new Map<string, string>());
+  const storyPreview = useRef<{ input: string; url: string } | null>(null);
+  const [agentId, setAgentId] = useState(agents[0] ? String(agents[0].id) : "");
 
-  const [agentId, setAgentId] = useState<string>("");
-  const [pageId, setPageId] = useState<string>("");
-
-  const [topic, setTopic] = useState("Create a viral Facebook post about crypto risk management");
+  const [topic, setTopic] = useState("");
   const [contentType, setContentType] = useState<ContentType>("text_post");
   const [loading, setLoading] = useState(false);
   const [out, setOut] = useState<ContentGenerateResponse | null>(null);
@@ -143,41 +130,17 @@ export function StudioClient() {
     return agents.find((a) => a.id === id) || null;
   }, [agents, agentId]);
 
-  const selectedPage = useMemo(() => {
-    const id = Number(pageId);
-    return pages.find((p) => p.id === id) || null;
-  }, [pages, pageId]);
+  const pageId = selectedAgent?.page_id || 0;
+  const selectedPage = pages.find((page) => page.id === pageId);
+  const timezone = selectedAgent?.posting_schedule?.timezone || accountZone;
+  const unsaved = draft.trim() && created?.content !== draft.trim();
 
   useEffect(() => {
-    let cancelled = false;
-    apiGetJson<{timezone?:string}>("/auth/me").then(u=>{if(!cancelled)setTimezone(u.timezone||"America/New_York")}).catch(()=>{});
-    async function load() {
-      try {
-        const [a, p] = await Promise.all([
-          apiGetJson<AgentRow[]>(`/agents?user_id=${userId}`),
-          apiGetJson<PageRow[]>(`/pages?user_id=${userId}`),
-        ]);
-        if (cancelled) return;
-        setAgents(a);
-        setPages(p);
-        const firstAgent = a[0];
-        if (firstAgent) {
-          setAgentId(String(firstAgent.id));
-          setPageId(String(firstAgent.page_id));
-        } else if (p[0]) {
-          setPageId(String(p[0].id));
-        }
-      } catch {
-        if (cancelled) return;
-        setAgents([]);
-        setPages([]);
-      }
-    }
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, [userId]);
+    if (!unsaved) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [unsaved]);
 
   // Keep the image text seeded from the generated quote/draft, but don't overwrite user edits.
   useEffect(() => {
@@ -188,11 +151,11 @@ export function StudioClient() {
   }, [draft]);
 
   async function generate() {
+    if (!topic.trim() || !agentId) return;
+    if (unsaved && !window.confirm("Replace your unsaved draft with newly generated content?")) return;
     setLoading(true);
     setErr(null);
     setCreated(null);
-    createKey.current=null;
-    storyKey.current=null;
     try {
       const res = await runJob<ContentGenerateResponse>("content", {
         agent_id: Number(agentId || 0),
@@ -332,6 +295,20 @@ export function StudioClient() {
       const a = selectedAgent;
       const text = quoteText.trim() || draft.trim() || " ";
 
+      if (contentType === "story_image") {
+        const asset = await mediaJob({
+          agent_id: Number(agentId),
+          kind: "twitter_style",
+          provider: "render",
+          size: "1080x1920",
+          template: "twitter_dark",
+          display_name: a?.name || "Agent",
+          text: draft.trim() || text,
+        });
+        setMedia(asset);
+        return;
+      }
+
       // Twitter templates are rendered via the twitter_style renderer.
       if (quoteTemplate === "twitter_light" || quoteTemplate === "twitter_dark") {
         const res = await mediaJob( {
@@ -376,7 +353,9 @@ export function StudioClient() {
     setCreating(true);
     setErr(null);
     try {
-      const scheduled_time = scheduledLocal ? localInputToUtc(scheduledLocal,timezone) : null;
+      if (!selectedAgent || !selectedPage) throw new Error("Select an agent connected to a Facebook Page.");
+      if (!draft.trim()) throw new Error("Write or generate a draft before saving.");
+      const scheduled_time = mode === "schedule" && scheduledLocal ? localInputToUtc(scheduledLocal, timezone) : null;
       if (mode === "schedule" && (!scheduled_time || new Date(scheduled_time).getTime() <= Date.now())) {
         throw new Error("Choose a future date and time before scheduling.");
       }
@@ -386,34 +365,22 @@ export function StudioClient() {
       if (contentType === "carousel_post" && carouselMedia.length < 2) {
         throw new Error("Generate the carousel images before creating the post.");
       }
-      const isStoryOnly = contentType === "story_image";
-
-      // Stories require an image. If none exists, generate a vertical snapshot from the current draft text.
-      let storyMediaUrl = media?.url || null;
-      if (isStoryOnly && !storyMediaUrl) {
-        const a = selectedAgent;
-        const storyAsset = await mediaJob( {
-          agent_id: Number(agentId || 0),
-          kind: "twitter_style",
-          provider: "render",
-          size: "1080x1920",
-          template: "twitter_dark",
-          display_name: a?.name || "Agent",
-          handle: a?.name ? `@${a.name.toLowerCase().replace(/[^a-z0-9_]+/g, "").slice(0, 15)}` : "@agent",
-          verified: true,
-          text: draft.trim() || " ",
-        });
-        setMedia(storyAsset);
-        storyMediaUrl = storyAsset.url || null;
+      if (media && media.agent_id !== selectedAgent.id) {
+        throw new Error("Generate media for the selected agent.");
       }
-
-      createKey.current ||= crypto.randomUUID();
-      const res = await apiPostJson<PostResponse>("/posts", {
-        idempotency_key:createKey.current,
+      const isStoryOnly = contentType === "story_image";
+      if (isStoryOnly && !media?.url) throw new Error("Render a Story preview before saving.");
+      async function submitPost(payload: object) {
+        const fingerprint = JSON.stringify(payload);
+        const key = createKeys.current.get(fingerprint) || crypto.randomUUID();
+        createKeys.current.set(fingerprint, key);
+        return apiPostJson<PostResponse>("/posts", { ...payload, idempotency_key: key });
+      }
+      const res = await submitPost({
         agent_id: Number(agentId || 0),
         page_id: Number(pageId || 0),
         content: draft.trim(),
-        media_url: isStoryOnly ? storyMediaUrl : media?.url || null,
+        media_url: media?.url || null,
         media_urls: contentType === "carousel_post" ? carouselMedia.map((asset) => asset.url).filter(Boolean) : [],
         content_type: isStoryOnly ? "story_image" : contentType === "carousel_post" ? "carousel_post" : (media?.url ? "image_post" : "text_post"),
         scheduled_time: mode === "schedule" ? scheduled_time : null,
@@ -421,10 +388,13 @@ export function StudioClient() {
         approved: mode !== "draft",
       });
       setCreated(res);
+      onCreated();
 
       // Manual studio workflow: also create a Story post record next to the feed post.
       if (!isStoryOnly && alsoShareToStory && !(selectedAgent?.story_enabled && selectedAgent.story_share_all_posts)) {
         let storyUrl = media?.url || null;
+        const previewInput = JSON.stringify([agentId, draft.trim()]);
+        if (!storyUrl && storyPreview.current?.input === previewInput) storyUrl = storyPreview.current.url;
         if (!storyUrl) {
           const a = selectedAgent;
           const storyAsset = await mediaJob( {
@@ -439,11 +409,11 @@ export function StudioClient() {
             text: draft.trim() || " ",
           });
           storyUrl = storyAsset.url || null;
+          if (storyUrl) storyPreview.current = { input: previewInput, url: storyUrl };
         }
 
         if (storyUrl) {
-          await apiPostJson<PostResponse>("/posts", {
-            idempotency_key:storyKey.current ||= crypto.randomUUID(),
+          await submitPost({
             agent_id: Number(agentId || 0),
             page_id: Number(pageId || 0),
             content: draft.trim(),
@@ -453,6 +423,7 @@ export function StudioClient() {
             publish_now: mode === "publish",
             approved: mode !== "draft",
           });
+          onCreated();
         }
       }
     } catch (e: unknown) {
@@ -477,11 +448,11 @@ export function StudioClient() {
             <select
               value={agentId}
               onChange={(e) => {
-                const next = e.target.value;
-                setAgentId(next);
-                const a = agents.find((x) => x.id === Number(next));
-                if (a) setPageId(String(a.page_id));
+                setAgentId(e.target.value);
+                setMedia(null);
+                setCarouselMedia([]);
               }}
+              disabled={loading || creating}
               className="mt-1 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-white outline-none focus:border-white/20"
             >
               {agents.map((a) => (
@@ -493,28 +464,18 @@ export function StudioClient() {
             </select>
           </label>
 
-          <label className="block text-xs text-white/60">
-            Page
-            <select
-              value={pageId}
-              disabled={Boolean(selectedAgent)}
-              onChange={(e) => setPageId(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-white outline-none focus:border-white/20"
-            >
-              {pages.map((p) => (
-                <option key={p.id} value={String(p.id)}>
-                  {(p.page_name || p.page_id) + ` (${p.platform})`}
-                </option>
-              ))}
-              {pages.length === 0 ? <option value="">No pages connected</option> : null}
-            </select>
-          </label>
+          <p className="text-sm text-white/70">Page: {selectedPage?.page_name || selectedPage?.page_id || "No Page selected"}</p>
 
           <label className="block text-xs text-white/60">
             Content Type
             <select
               value={contentType}
-              onChange={(e) => setContentType(e.target.value as ContentType)}
+              onChange={(e) => {
+                setContentType(e.target.value as ContentType);
+                setMedia(null);
+                setCarouselMedia([]);
+              }}
+              disabled={loading || creating}
               className="mt-1 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-white outline-none focus:border-white/20"
             >
               <option value="text_post">Text Post</option>
@@ -540,7 +501,7 @@ export function StudioClient() {
           <button
             type="button"
             onClick={generate}
-            disabled={loading || !agentId}
+            disabled={loading || creating || !agentId || !topic.trim()}
             className={[
               "w-full rounded-xl px-4 py-2 text-sm font-medium transition",
               "border border-white/10 bg-white/5 hover:bg-white/10",
@@ -673,7 +634,7 @@ export function StudioClient() {
       {media?.url ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={toAbsoluteUrl(media.url) || ""}
+                src={mediaPreviewUrl(media.url)}
                 alt="Generated media"
                 className="mt-3 aspect-square w-full rounded-xl border border-white/10 object-cover"
               />
@@ -709,7 +670,7 @@ export function StudioClient() {
                     loading ? "opacity-70" : "",
                   ].join(" ")}
                 >
-                  {loading ? "..." : media?.url ? "Regenerate" : "Render"}
+                  {loading ? "Rendering…" : contentType === "story_image" ? "Render Story preview" : media?.url ? "Regenerate" : "Render"}
                 </button>
               </div>
               <div className="text-[11px] text-white/55">

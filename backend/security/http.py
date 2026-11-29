@@ -8,10 +8,17 @@ from __future__ import annotations
 import ipaddress
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from threading import BoundedSemaphore
 from urllib.parse import urljoin, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+
+
+_DOWNLOAD_WORKERS = 8
+_download_pool = ThreadPoolExecutor(max_workers=_DOWNLOAD_WORKERS, thread_name_prefix='bounded-download')
+_download_slots = BoundedSemaphore(_DOWNLOAD_WORKERS)
 
 
 def public_destination(url: str, *, allowed_hosts: set[str] | None = None) -> tuple[str, int, str]:
@@ -55,12 +62,31 @@ class _PinnedAdapter(HTTPAdapter):
 def safe_get(url: str, *, max_bytes: int = 15 * 1024 * 1024, timeout: float = 30,
              headers: dict[str, str] | None = None, allowed_hosts: set[str] | None = None,
              max_redirects: int = 4) -> requests.Response:
-    current = url
+    if not _download_slots.acquire(blocking=False):
+        raise RuntimeError('Outbound download capacity is busy')
     deadline = time.monotonic() + timeout
+    try:
+        future = _download_pool.submit(_fetch, url, max_bytes=max_bytes, deadline=deadline, headers=headers, allowed_hosts=allowed_hosts, max_redirects=max_redirects)
+    except BaseException:
+        _download_slots.release()
+        raise
+    future.add_done_callback(lambda _: _download_slots.release())
+    try:
+        return future.result(timeout=max(0, deadline - time.monotonic()))
+    except FutureTimeout:
+        future.cancel()
+        raise RuntimeError('Outbound request deadline exceeded') from None
+
+
+def _fetch(url: str, *, max_bytes: int, deadline: float, headers: dict[str, str] | None,
+           allowed_hosts: set[str] | None, max_redirects: int) -> requests.Response:
+    current = url
     for hop in range(max_redirects + 1):
         if time.monotonic() >= deadline:
             raise RuntimeError("Outbound request deadline exceeded")
         host, port, ip = public_destination(current, allowed_hosts=allowed_hosts)
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Outbound request deadline exceeded')
         with requests.Session() as session:
             session.trust_env = False  # Proxy environment variables must not bypass destination checks.
             session.mount(urlsplit(current).scheme + "://", _PinnedAdapter(host, port, ip))

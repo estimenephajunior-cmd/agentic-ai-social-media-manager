@@ -231,12 +231,12 @@ def classify_pending_comments(*, db: Session, post_id: int, max_to_classify: int
     skipped_spam = 0
     for c in pending:
         cat = classify_comment(c.content)
-        c.sentiment = cat
+        c.sentiment = 'criticism' if cat == 'complaint' else cat
         classified += 1
         if cat == "spam":
             skipped_spam += 1
             c.reply_status = "skipped"
-        elif cat == 'criticism':
+        elif cat == 'complaint':
             c.reply_status = 'review'
     if classified:
         db.commit()
@@ -292,8 +292,13 @@ def reply_to_pending_comments(*, db: Session, agent: Agent, page: Page, post: Po
     )
 
     for c in pending:
-        if c.sentiment == "spam":
+        category = c.sentiment or classify_comment(c.content)
+        if category == "spam":
             c.reply_status = "skipped"
+            continue
+        if category in {'complaint', 'criticism'}:
+            c.sentiment = 'criticism'
+            c.reply_status = 'review'
             continue
 
         # Baseline safe reply
@@ -366,6 +371,7 @@ def reply_to_pending_comments(*, db: Session, agent: Agent, page: Page, post: Po
         except Exception:
             logger.exception("Reply failed for comment %s", c.id)
 
+    db.commit()
     return replied
 
 

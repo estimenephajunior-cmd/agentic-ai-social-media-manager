@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
 from typing import Literal
+from backend.api.schemas.post import as_utc
 
 
 class CommentResponse(BaseModel):
@@ -24,14 +25,23 @@ class CommentResponse(BaseModel):
     reply_error: str | None = None
     created_at: datetime
 
+    @field_serializer('replied_at', 'created_at', when_used='json')
+    def serialize_timestamp(self, value: datetime | None):
+        value = as_utc(value)
+        return value.isoformat() if value else None
+
 
 class SuggestReplyResponse(BaseModel):
     comment_id: int
     suggested_reply: str
 
 
+class SuggestReplyJobRequest(BaseModel):
+    comment_id: int = Field(gt=0)
+
+
 class ApproveReplyRequest(BaseModel):
-    reply: str | None = None
+    reply: str | None = Field(default=None, max_length=5000)
     replace: bool = False
 
 

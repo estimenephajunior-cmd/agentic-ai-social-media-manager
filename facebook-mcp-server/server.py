@@ -1,8 +1,11 @@
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.mcpserver import MCPServer
+except ModuleNotFoundError:
+    from mcp.server.fastmcp import FastMCP as MCPServer
 from manager import Manager
 from typing import Any
 
-mcp = FastMCP("FacebookMCP")
+mcp = MCPServer("FacebookMCP")
 manager = Manager()
 
 @mcp.tool()
@@ -82,7 +85,7 @@ def filter_negative_comments(comments: dict[str, Any]) -> list[dict[str, Any]]:
     return manager.filter_negative_comments(comments)
 
 @mcp.tool()
-def get_number_of_comments(post_id: str) -> int:
+def get_number_of_comments(post_id: str) -> int | dict[str, Any]:
     """Count the number of comments on a given post.
     Input: post_id (str)
     Output: integer count of comments
@@ -241,7 +244,13 @@ def schedule_post(message: str, publish_time: int) -> dict[str, Any]:
     return manager.schedule_post(message, publish_time)
 
 @mcp.tool()
-def get_page_fan_count() -> int:
+def get_page_audience_counts() -> dict[str, Any]:
+    """Return distinct likes and followers counts for the configured Page."""
+    return manager.get_page_audience_counts()
+
+
+@mcp.tool()
+def get_page_fan_count() -> int | dict[str, Any]:
     """Get the Page's total fan/like count.
     Input: None
     Output: integer fan count
@@ -249,7 +258,7 @@ def get_page_fan_count() -> int:
     return manager.get_page_fan_count()
 
 @mcp.tool()
-def get_post_share_count(post_id: str) -> int:
+def get_post_share_count(post_id: str) -> int | dict[str, Any]:
     """Get the number of shares for a post.
     Input: post_id (str)
     Output: integer share count
@@ -296,7 +305,5 @@ def unlike_comment(comment_id: str) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    # Default transport is stdio, which is what most MCP clients expect.
-    # You can override transport via code if you want to expose SSE/HTTP instead.
-    mcp.run()
+    mcp.run(transport="stdio")
 

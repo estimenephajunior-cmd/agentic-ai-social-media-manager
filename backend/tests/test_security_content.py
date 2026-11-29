@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import base64
+import time
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -22,6 +23,17 @@ def dns(ip):
 
 
 class OutboundSecurityTests(unittest.TestCase):
+    def test_total_download_deadline_also_bounds_resolution(self):
+        def delayed_resolution(*args, **kwargs):
+            time.sleep(0.25)
+            return ('example.com', 443, '8.8.8.8')
+
+        with patch('backend.security.http.public_destination', side_effect=delayed_resolution):
+            start = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, 'deadline exceeded'):
+                safe_get('https://example.com/file', timeout=0.02)
+            self.assertLess(time.monotonic() - start, 0.2)
+
     def test_private_and_mixed_dns_are_rejected(self):
         for ip in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "224.0.0.1"):
             with self.subTest(ip=ip), patch("backend.security.http.socket.getaddrinfo", return_value=dns(ip)):

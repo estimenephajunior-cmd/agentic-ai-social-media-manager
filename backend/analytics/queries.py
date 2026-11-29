@@ -13,40 +13,25 @@ from backend.models.page_metric import PageMetric
 from backend.models.post import Post
 
 
-def follower_growth_over_time(*, db: Session, page_id: int, days: int = 30, user_id: int | None = None) -> list[dict]:
+def follower_growth_over_time(*, db: Session, page_id: int, days: int = 30, user_id: int | None = None, followers: bool = False) -> list[dict]:
     since = datetime.now(timezone.utc) - timedelta(days=days)
 
     if user_id is not None and db.query(Page.id).filter(Page.id == page_id, Page.user_id == user_id).first() is None:
         return []
 
-    # SQLite doesn't support date_trunc; use strftime/date instead.
-    if db.bind is not None and db.bind.dialect.name == "sqlite":
-        day_expr = func.date(PageMetric.timestamp).label("day")
-        rows = (
-            db.query(
-                day_expr,
-                func.max(PageMetric.fan_count).label("fan_count"),
-            )
-            .filter(PageMetric.page_id == page_id)
-            .filter(PageMetric.timestamp >= since)
-            .group_by(day_expr)
-            .order_by(day_expr.asc())
-            .all()
-        )
-    else:
-        day_expr = func.date_trunc("day", PageMetric.timestamp).label("day")
-        rows = (
-            db.query(
-                day_expr,
-                func.max(PageMetric.fan_count).label("fan_count"),
-            )
-            .filter(PageMetric.page_id == page_id)
-            .filter(PageMetric.timestamp >= since)
-            .group_by(day_expr)
-            .order_by(day_expr.asc())
-            .all()
-        )
-    return [{"day": (r.day.isoformat() if hasattr(r.day, "isoformat") else str(r.day)), "fan_count": int(r.fan_count)} for r in rows]
+    value = PageMetric.followers_count if followers else PageMetric.fan_count
+    timestamp = PageMetric.timestamp
+    if db.bind is not None and db.bind.dialect.name == 'postgresql':
+        timestamp = func.timezone('UTC', timestamp)
+    day = func.date(timestamp)
+    samples = db.query(
+        day.label('day'),
+        value.label('count'),
+        func.row_number().over(partition_by=day, order_by=(PageMetric.timestamp.desc(), PageMetric.id.desc())).label('position'),
+    ).filter(PageMetric.page_id == page_id, PageMetric.timestamp >= since, value.is_not(None)).subquery()
+    rows = db.query(samples.c.day, samples.c.count).filter(samples.c.position == 1).order_by(samples.c.day.asc()).all()
+    name = 'followers_count' if followers else 'fan_count'
+    return [{"day": str(row.day), name: int(row.count)} for row in rows]
 
 
 def engagement_rate_per_post(*, db: Session, agent_id: int | None = None, limit: int = 50, user_id: int | None = None) -> list[dict]:

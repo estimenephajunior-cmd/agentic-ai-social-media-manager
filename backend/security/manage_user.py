@@ -18,6 +18,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--email", required=True)
     parser.add_argument("--member", action="store_true", help="Create an ordinary account instead of an administrator")
+    parser.add_argument('--reset-authenticator', action='store_true', help='Clear two-step verification for an existing account during account recovery')
     args = parser.parse_args()
     from backend.db.migrate import run_migrations
     run_migrations()
@@ -35,7 +36,13 @@ def main() -> None:
             db.add(user)
         else:
             user.password = encoded
-            user.plan = "free" if args.member else "admin"
+            if args.member:
+                user.plan = 'free'
+            if args.reset_authenticator:
+                user.totp_secret = user.totp_pending_secret = user.totp_last_counter = None
+                user.recovery_code_hashes = []
+            from backend.models.operations import SecurityEvent
+            db.add(SecurityEvent(user_id=user.id, event_type='administrator_recovered_account' if args.reset_authenticator else 'administrator_reset_password'))
             db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
         db.commit()
     print("Account provisioned. Sign in from the dashboard.")

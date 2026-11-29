@@ -46,17 +46,18 @@ def collect_page_fans(*, db: Session, user_id: int | None = None) -> int:
         if page.platform != "facebook":
             continue
 
-        async def _fans() -> int:
+        async def _fans() -> dict[str, int]:
             client = build_facebook_mcp_client(page)
-            return await client.get_page_fan_count()
+            return await client.get_page_audience_counts()
 
         try:
-            fan_count = anyio.run(_fans)
+            audience = anyio.run(_fans)
+            fan_count = audience['fan_count']
         except Exception as exc:
             logger.warning("Page metrics collection failed for page %s (%s)", page.id, type(exc).__name__)
             continue
 
-        db.add(PageMetric(page_id=page.id, fan_count=int(fan_count)))
+        db.add(PageMetric(page_id=page.id, fan_count=fan_count, followers_count=audience.get('followers_count')))
         db.commit()
         sampled += 1
     return sampled
@@ -120,18 +121,20 @@ def collect_post_metrics(*, db: Session, lookback_days: int = 7, limit: int = 50
         comments = int(m.get("comment_count") or 0)
         shares = int(m.get("shares") or 0)
 
-        impressions = 0
+        impressions = None
         imp_raw = m.get("impressions")
         if isinstance(imp_raw, dict) and "data" in imp_raw:
             for item in imp_raw.get("data", []):
                 if item.get("name") != "post_impressions":
                     continue
                 val = (item.get("values") or [{}])[0].get("value")
-                try:
-                    impressions = int(val)
-                except Exception:
-                    impressions = 0
+                if type(val) is int and val >= 0:
+                    impressions = val
                 break
+
+        if impressions is None:
+            logger.warning('No impressions measurement available for post %s', post.id)
+            continue
 
         points = engagement_points(likes=likes, comments=comments, shares=shares)
         engagement_rate = float((likes + comments + shares) / impressions) if impressions > 0 else 0.0

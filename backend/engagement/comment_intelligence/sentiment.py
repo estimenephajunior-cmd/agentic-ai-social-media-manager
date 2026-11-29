@@ -29,10 +29,6 @@ def classify_comment(text: str) -> CommentCategory:
     if any(m in t for m in spam_markers):
         return "spam"
 
-    question_markers = ["?", "how", "what", "why", "when", "where", "help", "explain"]
-    if "?" in t or any(t.startswith(w + " ") for w in question_markers) or any(f" {w} " in t for w in question_markers):
-        return "question"
-
     complaint_markers = [
         "wrong",
         "not true",
@@ -46,6 +42,10 @@ def classify_comment(text: str) -> CommentCategory:
     ]
     if any(m in t for m in complaint_markers):
         return "complaint"
+
+    question_markers = ["how", "what", "why", "when", "where", "help", "explain"]
+    if "?" in t or any(t.startswith(w + " ") for w in question_markers) or any(f" {w} " in t for w in question_markers):
+        return "question"
 
     return "positive"
 

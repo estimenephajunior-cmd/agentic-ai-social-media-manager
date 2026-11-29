@@ -20,7 +20,7 @@ from backend.security.guardrails import validate_post
 def publish_comment_reply(*, db: Session, agent: Agent, page: Page, post: Post, comment: Comment, text: str, manual: bool = False, replace: bool = False) -> bool:
     if not manual and (not agent.auto_reply_enabled or agent.status != "active" or comment.reply_status != "pending"):
         return False
-    if not manual and comment.sentiment in {'criticism', 'spam'}:
+    if not manual and comment.sentiment in {'complaint', 'criticism', 'spam'}:
         return False
     if comment.reply_status in {"replying", "uncertain"} or (comment.reply_status == "replied" and not replace):
         return False
@@ -58,11 +58,14 @@ def publish_comment_reply(*, db: Session, agent: Agent, page: Page, post: Post, 
     db.commit()
 
     async def send():
-        client = build_facebook_mcp_client(page)
-        if replace and previous_reply:
-            # A failed deletion must stop replacement; posting anyway duplicates it.
-            await client.delete_comment(previous_reply)
-        return await client.reply_to_comment(str(post.platform_post_id), comment.comment_id, text)
+        with anyio.fail_after(105):
+            client = build_facebook_mcp_client(page)
+            if replace and previous_reply:
+                # Record the deletion before sending the replacement.
+                await client.delete_comment(previous_reply)
+                comment.platform_reply_id = None
+                db.commit()
+            return await client.reply_to_comment(str(post.platform_post_id), comment.comment_id, text)
 
     try:
         reply_id = require_object_id(anyio.run(send))

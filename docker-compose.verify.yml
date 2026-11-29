@@ -4,6 +4,8 @@ x-fixture: &fixture
   build:
     context: .
     dockerfile: backend/Dockerfile
+    args:
+      INSTALL_CAPTURE_BROWSER: "false"
   environment: &fixture-environment
     ENV_FILE: /nonexistent/fixture.env
     ENVIRONMENT: test
@@ -23,7 +25,7 @@ x-fixture: &fixture
 
 services:
   postgres:
-    image: postgres:16
+    image: ${FIXTURE_POSTGRES_IMAGE:-postgres:16}
     environment:
       POSTGRES_USER: fixture
       POSTGRES_PASSWORD: fixture-only-password
@@ -36,7 +38,7 @@ services:
       timeout: 3s
       retries: 30
   redis:
-    image: redis:7
+    image: ${FIXTURE_REDIS_IMAGE:-redis:7}
     command: [redis-server, --appendonly, "yes"]
     volumes:
       - fixture_redis:/data
@@ -57,7 +59,7 @@ services:
       migrate: {condition: service_completed_successfully}
   worker:
     <<: *fixture
-    command: [celery, -A, backend.workers.celery_app.celery_app, worker, -Q, fixture-unused, --concurrency, "1", -l, WARNING]
+    command: [celery, -A, backend.workers.celery_app.celery_app, worker, -Q, content, --concurrency, "1", -l, WARNING]
     depends_on:
       migrate: {condition: service_completed_successfully}
   checks:
@@ -79,3 +81,7 @@ volumes:
   fixture_redis:
   fixture_media:
   restored_media:
+
+networks:
+  default:
+    internal: true

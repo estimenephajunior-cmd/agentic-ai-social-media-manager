@@ -6,20 +6,17 @@ from sqlalchemy.orm import Session
 from backend.api.schemas.page import (
     BulkConnectResponse,
     FacebookConnectFromUserTokenRequest,
-    FacebookConnectGroupsFromUserTokenRequest,
     FacebookDiscoverRequest,
     FacebookDiscoverResponse,
-    FacebookDiscoverGroupsResponse,
     FacebookDiscoveredPage,
-    FacebookDiscoveredGroup,
     PageConnectRequest,
     PageResponse,
 )
 from backend.db.session import get_db
 from backend.integrations.facebook.graph import list_managed_pages
 from backend.models.page import Page
+from backend.models.operations import SecurityEvent
 from backend.security.crypto import encrypt_token as _encrypt_token
-from config.settings import settings
 
 router = APIRouter()
 
@@ -31,32 +28,42 @@ def encrypt_token(value: str) -> str:
         raise HTTPException(503, "Page token encryption is not configured correctly") from exc
 
 
-def _graph_base() -> str:
-    version = (getattr(settings, "facebook_graph_api_version", None) or "v23.0").strip()
-    if not version.startswith("v"):
-        version = f"v{version}"
-    return f"https://graph.facebook.com/{version}"
+def _lock_connections(db: Session, user_id: int) -> None:
+    from backend.models.user import User
+    if db.info.get("tenant_id") != user_id:
+        raise HTTPException(403, "Page owner must match the signed-in account")
+    db.query(User).filter(User.id == user_id).update({User.id: User.id}, synchronize_session=False)
+
+
+def _store_connection(db: Session, user_id: int, page_id: str, token: str, name: str | None) -> Page:
+    page = db.query(Page).filter_by(user_id=user_id, platform="facebook", page_id=page_id).one_or_none()
+    encrypted = encrypt_token(token)
+    if page is None:
+        page = Page(user_id=user_id, platform="facebook", page_id=page_id, access_token=encrypted, page_name=name)
+        db.add(page)
+    else:
+        page.access_token = encrypted
+        page.credential_issue_at = None
+        if name is not None:
+            page.page_name = name
+    db.add(SecurityEvent(user_id=user_id, event_type='page_credentials_updated'))
+    db.flush()
+    return page
+
+
+def _page_data(page: Page) -> PageResponse:
+    return PageResponse(id=page.id, user_id=page.user_id, platform=page.platform, page_id=page.page_id, page_name=page.page_name)
 
 
 @router.post("/connect", response_model=PageResponse)
 def connect_page(payload: PageConnectRequest, db: Session = Depends(get_db)) -> PageResponse:
-    page = Page(
-        user_id=payload.user_id,
-        platform=payload.platform,
-        page_id=payload.page_id,
-        access_token=encrypt_token(payload.access_token),
-        page_name=payload.page_name,
-    )
-    db.add(page)
+    if payload.platform != "facebook":
+        raise HTTPException(422, "Connect a Facebook Page")
+    _lock_connections(db, payload.user_id)
+    page = _store_connection(db, payload.user_id, payload.page_id, payload.access_token, payload.page_name)
+    result = _page_data(page)
     db.commit()
-    db.refresh(page)
-    return PageResponse(
-        id=page.id,
-        user_id=page.user_id,
-        platform=page.platform,
-        page_id=page.page_id,
-        page_name=page.page_name,
-    )
+    return result
 
 
 @router.get("", response_model=list[PageResponse])
@@ -83,58 +90,17 @@ def discover_facebook_pages(payload: FacebookDiscoverRequest) -> FacebookDiscove
     """
     try:
         pages = list_managed_pages(user_access_token=payload.user_access_token)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from None
 
     return FacebookDiscoverResponse(
         pages=[FacebookDiscoveredPage(page_id=p.page_id, page_name=p.name) for p in pages],
     )
 
 
-@router.post("/facebook/discover-groups", response_model=FacebookDiscoverGroupsResponse)
-def discover_facebook_groups(payload: FacebookDiscoverRequest) -> FacebookDiscoverGroupsResponse:
-    """
-    Discover Facebook Groups available to the user token.
-
-    This does NOT store the token; it only returns group ids/names for selection in the UI.
-    """
-    import requests
-
-    token = (payload.user_access_token or "").strip()
-    if not token:
-        raise HTTPException(status_code=400, detail="user_access_token is required")
-
-    base = _graph_base()
-    url = f"{base}/me/groups"
-    resp = requests.get(
-        url,
-        params={"access_token": token, "fields": "id,name,privacy,administrator", "limit": 200},
-        timeout=30,
-    )
-    try:
-        j = resp.json()
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"Facebook Graph non-JSON response: {resp.status_code} {resp.text[:2000]}")
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=400, detail=str(j))
-
-    groups: list[FacebookDiscoveredGroup] = []
-    for item in (j.get("data") or []) if isinstance(j, dict) else []:
-        if not isinstance(item, dict):
-            continue
-        gid = str(item.get("id") or "").strip()
-        if not gid:
-            continue
-        groups.append(
-            FacebookDiscoveredGroup(
-                group_id=gid,
-                group_name=item.get("name"),
-                privacy=item.get("privacy"),
-                administrator=bool(item.get("administrator")) if item.get("administrator") is not None else None,
-            )
-        )
-
-    return FacebookDiscoverGroupsResponse(groups=groups)
+@router.post("/facebook/discover-groups", status_code=410)
+def discover_facebook_groups():
+    raise HTTPException(410, "Meta retired the Groups API. Connect a Facebook Page instead.")
 
 
 @router.post("/facebook/connect-from-user-token", response_model=BulkConnectResponse)
@@ -148,128 +114,23 @@ def connect_facebook_pages_from_user_token(
     """
     try:
         discovered = list_managed_pages(user_access_token=payload.user_access_token)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from None
 
-    allowed: set[str] | None = None
-    if payload.page_ids is not None:
-        allowed = {pid.strip() for pid in payload.page_ids if pid and pid.strip()}
-
-    out: list[PageResponse] = []
-    for p in discovered:
-        if allowed is not None and p.page_id not in allowed:
-            continue
-        if not p.page_access_token:
-            continue
-
-        existing = (
-            db.query(Page)
-            .filter(Page.user_id == payload.user_id, Page.platform == "facebook", Page.page_id == p.page_id)
-            .one_or_none()
-        )
-        if existing:
-            existing.access_token = encrypt_token(p.page_access_token)
-            existing.page_name = p.name
-            db.add(existing)
-            db.flush()
-            out.append(
-                PageResponse(
-                    id=existing.id,
-                    user_id=existing.user_id,
-                    platform=existing.platform,
-                    page_id=existing.page_id,
-                    page_name=existing.page_name,
-                )
-            )
-            continue
-
-        page = Page(
-            user_id=payload.user_id,
-            platform="facebook",
-            page_id=p.page_id,
-            access_token=encrypt_token(p.page_access_token),
-            page_name=p.name,
-        )
-        db.add(page)
-        db.flush()
-        out.append(PageResponse(id=page.id, user_id=page.user_id, platform=page.platform, page_id=page.page_id, page_name=page.page_name))
-
+    _lock_connections(db, payload.user_id)
+    selected = {page_id.strip() for page_id in payload.page_ids} if payload.page_ids is not None else None
+    pages = [
+        _page_data(_store_connection(db, payload.user_id, page.page_id, page.page_access_token, page.name))
+        for page in discovered
+        if page.page_access_token and (selected is None or page.page_id in selected)
+    ]
     db.commit()
-    return BulkConnectResponse(pages=out)
+    return BulkConnectResponse(pages=pages)
 
 
-@router.post("/facebook/connect-groups-from-user-token", response_model=BulkConnectResponse)
-def connect_facebook_groups_from_user_token(
-    payload: FacebookConnectGroupsFromUserTokenRequest, db: Session = Depends(get_db)
-) -> BulkConnectResponse:
-    """
-    Connect one or more Facebook Groups from a single user access token.
-
-    Important:
-    - Groups generally require a USER access token (not a Page token).
-    - We store the provided user token (encrypted) against each connected group for future probing/automation.
-    - This does NOT imply group posting/sharing is supported; use /facebook/probe/groups to verify permissions.
-    """
-    import requests
-
-    token = (payload.user_access_token or "").strip()
-    if not token:
-        raise HTTPException(status_code=400, detail="user_access_token is required")
-
-    base = _graph_base()
-    url = f"{base}/me/groups"
-    resp = requests.get(
-        url,
-        params={"access_token": token, "fields": "id,name,privacy,administrator", "limit": 200},
-        timeout=30,
-    )
-    try:
-        j = resp.json()
-    except ValueError:
-        raise HTTPException(status_code=400, detail=f"Facebook Graph non-JSON response: {resp.status_code} {resp.text[:2000]}")
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=400, detail=str(j))
-
-    discovered = [x for x in (j.get("data") or []) if isinstance(x, dict)]
-
-    allowed: set[str] | None = None
-    if payload.group_ids is not None:
-        allowed = {gid.strip() for gid in payload.group_ids if gid and gid.strip()}
-
-    out: list[PageResponse] = []
-    for g in discovered:
-        gid = str(g.get("id") or "").strip()
-        if not gid:
-            continue
-        if allowed is not None and gid not in allowed:
-            continue
-
-        existing = (
-            db.query(Page)
-            .filter(Page.user_id == payload.user_id, Page.platform == "facebook_group", Page.page_id == gid)
-            .one_or_none()
-        )
-        if existing:
-            existing.access_token = encrypt_token(token)
-            existing.page_name = g.get("name")
-            db.add(existing)
-            db.flush()
-            out.append(PageResponse(id=existing.id, user_id=existing.user_id, platform=existing.platform, page_id=existing.page_id, page_name=existing.page_name))
-            continue
-
-        row = Page(
-            user_id=payload.user_id,
-            platform="facebook_group",
-            page_id=gid,
-            access_token=encrypt_token(token),
-            page_name=g.get("name"),
-        )
-        db.add(row)
-        db.flush()
-        out.append(PageResponse(id=row.id, user_id=row.user_id, platform=row.platform, page_id=row.page_id, page_name=row.page_name))
-
-    db.commit()
-    return BulkConnectResponse(pages=out)
+@router.post("/facebook/connect-groups-from-user-token", status_code=410)
+def connect_facebook_groups_from_user_token():
+    raise HTTPException(410, "Meta retired the Groups API. Connect a Facebook Page instead.")
 
 
 @router.get("/{page_internal_id}", response_model=PageResponse)

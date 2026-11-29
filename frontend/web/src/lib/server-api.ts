@@ -16,12 +16,14 @@ function internalBase() {
 const cookieHeader = async () => (await cookies()).toString();
 export const currentSessionUser = cache(async (): Promise<SessionUser | null> => {
   const cookie = await cookieHeader();
-  const res = await fetch(`${internalBase()}/auth/me`, { headers: { Cookie: cookie, ...gatewayHeaders('GET', '/auth/me', cookie) }, cache: "no-store", signal: AbortSignal.timeout(15000) });
+  const res = await fetch(`${internalBase()}/auth/me`, { headers: { Cookie: cookie, ...gatewayHeaders('GET', '/auth/me') }, cache: "no-store", signal: AbortSignal.timeout(15000) });
   return res.ok ? res.json() as Promise<SessionUser> : null;
 });
 
 async function request<T>(path: string, init?: RequestInit, body?: unknown): Promise<T> {
-  const url = new URL(path.startsWith("/") ? path : `/${path}`, internalBase());
+  const base = new URL(internalBase());
+  const url = new URL(path.startsWith("/") ? path : `/${path}`, base);
+  if (url.origin !== base.origin) throw new Error("Invalid API destination");
   if (url.searchParams.has("user_id") || (body && typeof body === "object" && "user_id" in body)) {
     const user = await currentSessionUser();
     if (!user) throw new Error("Sign in required");
@@ -32,7 +34,7 @@ async function request<T>(path: string, init?: RequestInit, body?: unknown): Pro
   const res = await fetch(url, {
     ...init, cache: "no-store",
     signal: AbortSignal.timeout(30000),
-    headers: { "content-type": "application/json", Cookie: cookie, ...gatewayHeaders(init?.method || 'GET', url.pathname + url.search, cookie), ...(init?.headers || {}) },
+    headers: { "content-type": "application/json", Cookie: cookie, ...gatewayHeaders(init?.method || 'GET', decodeURIComponent(url.pathname) + url.search), ...(init?.headers || {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   if (!res.ok) throw new Error(`API ${res.status}: ${await res.text()}`);

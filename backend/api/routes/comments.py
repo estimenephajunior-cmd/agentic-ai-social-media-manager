@@ -115,6 +115,9 @@ def suggest_reply(comment_internal_id: int, db: Session = Depends(get_db)) -> Su
     if not c:
         raise HTTPException(status_code=404, detail="Comment not found")
 
+    if c.reply_status not in {'pending', 'review', 'failed'}:
+        raise HTTPException(409, 'Reply is no longer editable')
+
     post = db.get(Post, c.post_id)
     if not post:
         raise HTTPException(status_code=400, detail="Post not found for comment")
@@ -148,7 +151,9 @@ def suggest_reply(comment_internal_id: int, db: Session = Depends(get_db)) -> Su
     if not reply:
         raise HTTPException(status_code=400, detail="Failed to generate reply")
 
-    c.suggested_reply = reply
+    changed = db.query(Comment).filter(Comment.id == c.id, Comment.reply_status.in_(['pending', 'review', 'failed'])).update({Comment.suggested_reply: reply}, synchronize_session=False)
+    if not changed:
+        raise HTTPException(409, 'Reply changed while generating the suggestion')
     db.commit()
     return SuggestReplyResponse(comment_id=c.id, suggested_reply=reply)
 
@@ -187,8 +192,8 @@ def approve_reply(comment_internal_id: int, payload: ApproveReplyRequest, db: Se
 
     try:
         sent = publish_comment_reply(db=db, agent=agent, page=page, post=post, comment=c, text=reply_text, manual=True, replace=payload.replace)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to publish reply: {exc}") from exc
+    except Exception:
+        raise HTTPException(status_code=502, detail=c.reply_error or 'Facebook could not confirm the reply. Refresh the comment before retrying.') from None
     if not sent:
         raise HTTPException(status_code=409, detail="Reply blocked by state, guardrails or hourly limit")
     return {"ok": True}

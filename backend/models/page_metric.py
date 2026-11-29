@@ -19,6 +19,7 @@ class PageMetric(Base):
     page_id: Mapped[int] = mapped_column(ForeignKey("pages.id"), index=True, nullable=False)
 
     fan_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    followers_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )

@@ -18,6 +18,32 @@ logger = logging.getLogger(__name__)
 _KEY = "agentic:task-heartbeats:v1"
 _lock = Lock()
 _state: dict[str, dict[str, Any]] = {}
+_PERIODIC_TASKS = {
+    "orchestrator.tick",
+    "jobs.recover",
+    "post_scheduler_worker.tick",
+    "scheduler.tick",
+    "comment_monitor_worker.tick",
+    "analytics_collector_worker.tick",
+}
+
+
+def _record_periodic_pulse(name: str, stamp: datetime) -> None:
+    if name not in _PERIODIC_TASKS or settings.celery_always_eager:
+        return
+    from sqlalchemy import DateTime, bindparam, text
+    from backend.db.session import SessionLocal
+
+    try:
+        with SessionLocal() as db:
+            db.execute(text("""
+                INSERT INTO worker_pulses (name, seen_at) VALUES (:name, :stamp)
+                ON CONFLICT (name) DO UPDATE SET seen_at = excluded.seen_at
+                WHERE worker_pulses.seen_at < excluded.seen_at
+            """).bindparams(bindparam("stamp", type_=DateTime(timezone=True))), {"name": name, "stamp": stamp})
+            db.commit()
+    except Exception:
+        logger.warning("Unable to persist periodic worker heartbeat", exc_info=False)
 
 
 def _redis():
@@ -51,18 +77,22 @@ def _write(name: str, updates: dict[str, Any]) -> None:
 
 
 def mark_start(name: str, *, meta: dict[str, Any] | None = None) -> None:
-    _write(name, {"last_start": datetime.now(timezone.utc).isoformat(), "last_meta": meta or {}})
+    stamp = datetime.now(timezone.utc)
+    _write(name, {"last_start": stamp.isoformat(), "last_meta": meta or {}})
+    _record_periodic_pulse(name, stamp)
 
 
 def mark_finish(name: str, *, ok: bool, error: str | None = None, meta: dict[str, Any] | None = None) -> None:
+    stamp = datetime.now(timezone.utc)
     updates: dict[str, Any] = {
-        "last_finish": datetime.now(timezone.utc).isoformat(),
+        "last_finish": stamp.isoformat(),
         "last_ok": bool(ok),
         "last_error": error,
     }
     if meta is not None:
         updates["last_meta"] = meta
     _write(name, updates)
+    _record_periodic_pulse(name, stamp)
 
 
 def snapshot() -> dict[str, dict[str, Any]]:

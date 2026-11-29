@@ -42,6 +42,15 @@ class ReservationTests(unittest.TestCase):
         self.db.close()
         self.engine.dispose()
 
+    def test_scheduled_orchestrator_fans_out_only_the_requested_account(self):
+        for agent in self.agents:
+            agent.status = 'active'
+        self.db.commit()
+        with patch.object(tasks, 'SessionLocal', self.factory), patch.object(tasks, 'group') as group:
+            group.return_value.apply_async.return_value.id = 'fixture-group'
+            result = tasks.orchestrator_tick(user_id=self.user.id)
+        self.assertEqual(result, {'ok': True, 'agent_count': 1, 'group_id': 'fixture-group'})
+
     def test_expired_cleanup_is_scoped_and_preserves_ids(self):
         old = datetime.now(timezone.utc) - timedelta(hours=1)
         rows = [Post(agent_id=a.id, page_id=a.page_id, content="[Generating]", post_status="generating", publish_started_at=old, generation_key=str(a.id)) for a in self.agents]

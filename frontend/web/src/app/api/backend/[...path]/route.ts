@@ -3,7 +3,7 @@ import { gatewayHeaders } from "@/lib/gateway";
 
 async function proxy(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
   const { path } = await context.params;
-  if (path.some((p) => p === ".." || p.includes("\\") || p.includes("/"))) return new Response("Invalid path", { status: 400 });
+  if (path.some((p) => p === "." || p === ".." || p.includes("\\") || p.includes("/"))) return new Response("Invalid path", { status: 400 });
   if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
     const origin = request.headers.get("origin");
     let matchesHost = !origin;
@@ -31,8 +31,9 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path: st
   // Next server cannot be reached directly. Never trust arbitrary XFF values.
   const trustedHeader = process.env.TRUSTED_CLIENT_IP_HEADER;
   const client = trustedHeader ? request.headers.get(trustedHeader)?.slice(0, 128) || "gateway" : "gateway";
-  const signedPath = new URL(target).pathname + new URL(target).search;
-  for (const [name, value] of Object.entries(gatewayHeaders(request.method, signedPath, request.headers.get("cookie") || "", client))) headers.set(name, value);
+  const targetUrl = new URL(target);
+  const signedPath = decodeURIComponent(targetUrl.pathname) + targetUrl.search;
+  for (const [name, value] of Object.entries(gatewayHeaders(request.method, signedPath, client))) headers.set(name, value);
   let body: ArrayBuffer | undefined;
   if (!["GET", "HEAD"].includes(request.method)) {
     const length = Number(request.headers.get("content-length") || 0);
@@ -64,7 +65,7 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path: st
     return Response.json({ detail: "Backend unavailable or request timed out" }, { status: 503 });
   }
   const outgoing = new Headers({ "Cache-Control": "no-store" });
-  for (const name of ["content-type", "set-cookie", "content-disposition", "retry-after"]) {
+  for (const name of ["content-type", "set-cookie", "content-disposition", "retry-after", "content-security-policy"]) {
     const value = upstream.headers.get(name);
     if (value) outgoing.set(name, value);
   }

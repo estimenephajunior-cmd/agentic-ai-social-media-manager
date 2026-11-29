@@ -15,6 +15,7 @@ from backend.db.session import SessionLocal
 from backend.integrations.facebook.service import build_facebook_mcp_client
 from backend.models.agent import Agent
 from backend.models.page import Page
+from backend.models.user import User
 from backend.models.post import Post
 from backend.scheduler.policy import ScheduleConfig, compute_next_slots
 from backend.content_engine.engine import ContentGenerationEngine
@@ -49,6 +50,9 @@ def run_agent_cycle(agent_id: int) -> dict:
             return {"ok": False, "error": f"agent {agent_id} not found"}
         if agent.status != "active":
             return {"ok": True, "skipped": True, "reason": f"agent status={agent.status}"}
+        page = db.get(Page, agent.page_id)
+        if not page or page.platform != 'facebook' or page.user_id != agent.user_id:
+            return {'ok': True, 'skipped': True, 'reason': 'Connect a Facebook Page before running this agent'}
     finally:
         db.close()
 
@@ -75,7 +79,7 @@ def scheduler_tick(user_id: int | None = None) -> dict:
 
         db = SessionLocal()
         try:
-            sources_q = db.query(TopicSource).join(Agent, Agent.id == TopicSource.agent_id)
+            sources_q = db.query(TopicSource).join(Agent, Agent.id == TopicSource.agent_id).filter(Agent.status == 'active')
             if user_id is not None:
                 sources_q = sources_q.filter(Agent.user_id == user_id)
             sources = (
@@ -134,15 +138,19 @@ def post_scheduler_worker_tick() -> dict:
     Publish scheduled posts that are due.
     """
     published = publish_due_scheduled_posts()
-    return {"ok": True, "published": published}
+    from backend.engagement.comment_intelligence.publishing import recover_interrupted_replies
+    with SessionLocal() as db:
+        uncertain_replies = recover_interrupted_replies(db)
+    return {"ok": True, "published": published, "uncertain_replies": uncertain_replies}
 
 
-def _normalize_schedule(agent: Agent) -> ScheduleConfig:
+def _normalize_schedule(agent: Agent, account_timezone: str | None = None) -> ScheduleConfig:
     cfg = agent.posting_schedule or {}
     if not isinstance(cfg, dict):
         cfg = {}
     typ = str(cfg.get("type") or "frequency")
-    tz = str(cfg.get("timezone") or "UTC")
+    inherited = account_timezone if cfg.get('timezone_mode') == 'account' else None
+    tz = str(cfg.get("timezone") or inherited or "UTC")
     if typ == "custom":
         times = cfg.get("times") if isinstance(cfg.get("times"), list) else None
         return ScheduleConfig(type="custom", timezone=tz, times=[str(x) for x in (times or [])])
@@ -178,12 +186,14 @@ def ensure_scheduled_queue(*, horizon_hours: int = 36, buffer_posts: int = 5, ag
             Post.error_message: "Generation reservation expired; a later tick will generate upcoming slots",
         }, synchronize_session=False)
         db.commit()
-        agents_q = db.query(Agent).filter(Agent.status == "active")
+        agents_q = db.query(Agent).join(Page, Page.id == Agent.page_id).filter(Agent.status == "active", Page.platform == 'facebook', Page.user_id == Agent.user_id)
         if agent_id is not None:
             agents_q = agents_q.filter(Agent.id == agent_id)
         if user_id is not None:
             agents_q = agents_q.filter(Agent.user_id == user_id)
         agents = agents_q.order_by(Agent.id).all()
+        if not agents:
+            return {'created': 0, 'skipped_no_topics': 0, 'blocked_guardrails': 0, 'generation_errors': 0}
         engine = ContentGenerationEngine()
         media_engine = MediaGenerationEngine()
         for agent in agents:
@@ -201,7 +211,8 @@ def ensure_scheduled_queue(*, horizon_hours: int = 36, buffer_posts: int = 5, ag
             if len(future) >= buffer_posts:
                 continue
 
-            cfg = _normalize_schedule(agent)
+            owner = db.get(User, agent.user_id)
+            cfg = _normalize_schedule(agent, owner.timezone if owner else None)
             slots = compute_next_slots(cfg, now_utc=now, horizon_hours=horizon_hours)
 
             # Avoid duplicates: existing scheduled times (minute precision).

@@ -1,19 +1,212 @@
 "use client";
-import {useCallback,useEffect,useState} from "react";
-import {apiGetJson,apiPostJson} from "@/lib/api";
-import {formatWhen} from "@/lib/display-time";
-type CommentRow={id:number;post_id:number;comment_id:string;author?:string|null;content:string;sentiment?:string|null;reply_status:string;like_count:number;pinned:boolean;suggested_reply?:string|null;approved_reply?:string|null;created_at:string;reply_started_at?:string|null;reply_error?:string|null};
-const actionable=new Set(["pending","review","failed"]);
-function Recovery({comment,onDone}:{comment:CommentRow;onDone:()=>void}){
-const[checked,setChecked]=useState(false),[platformId,setPlatformId]=useState(""),[busy,setBusy]=useState(false),[error,setError]=useState("");
-async function reconcile(outcome:string){setBusy(true);setError("");try{await apiPostJson("/comments/"+comment.id+"/reconcile",{checked_on_facebook:true,outcome,platform_reply_id:outcome==="replied"?platformId.trim()||null:null});onDone()}catch(e){setError(e instanceof Error?e.message:"Reconciliation failed")}finally{setBusy(false)}}
-return <div className="space-y-3 rounded-xl border border-amber-300/25 bg-amber-300/5 p-4"><p className="text-sm">Facebook may have received the reply. Check the conversation before resolving delivery.</p><label className="flex items-center gap-3 text-sm"><input type="checkbox" checked={checked} onChange={e=>setChecked(e.target.checked)}/>I checked the Facebook conversation</label><label className="block text-sm">Facebook reply ID (optional)<input className="field mt-1" value={platformId} onChange={e=>setPlatformId(e.target.value)}/></label><div className="flex flex-wrap gap-2"><button className="action" disabled={!checked||busy} onClick={()=>void reconcile("replied")}>Confirm replied</button><button className="action" disabled={!checked||busy} onClick={()=>void reconcile("not_replied")}>Confirm not replied · return to review</button></div>{error?<p role="alert" className="text-sm text-rose-200">{error}</p>:null}</div>
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { apiGetJson, apiPatchJson, apiPostJson } from "@/lib/api";
+import { formatWhen } from "@/lib/display-time";
+import { runJob } from "@/lib/jobs";
+
+type Comment = {
+  id: number;
+  post_id: number;
+  author?: string | null;
+  content: string;
+  sentiment?: string | null;
+  reply_status: string;
+  like_count: number;
+  pinned: boolean;
+  suggested_reply?: string | null;
+  approved_reply?: string | null;
+  created_at: string;
+  reply_started_at?: string | null;
+  reply_error?: string | null;
+};
+const editable = new Set(["pending", "review", "failed"]);
+const statuses = ["pending", "review", "replying", "replied", "failed", "uncertain", "skipped"];
+const pageSize = 20;
+
+function CommentCard({ comment, zone, onChange }: { comment: Comment; zone: string; onChange: () => Promise<void> }) {
+  const [draft, setDraft] = useState(comment.suggested_reply || "");
+  const [savedDraft, setSavedDraft] = useState(comment.suggested_reply || "");
+  const [busy, setBusy] = useState(false);
+  const [working, setWorking] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [checked, setChecked] = useState(false);
+  const [platformId, setPlatformId] = useState("");
+  const dirty = draft !== savedDraft;
+  const locked = useRef(false);
+  const suggestionRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => () => suggestionRequest.current?.abort(), []);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+
+  async function run(action: "suggest-reply" | "approve-reply" | "ignore" | "save" | "replied" | "not_replied") {
+    if (locked.current) return;
+    locked.current = true;
+    setBusy(true);
+    setWorking(action === "suggest-reply" ? "Queuing suggestion…" : "Working…");
+    setError("");
+    setNotice("");
+    const path = "/comments/" + comment.id;
+    try {
+      if (action === "save") {
+        await apiPatchJson(path, { suggested_reply: draft });
+        setSavedDraft(draft);
+        setNotice("Reply draft saved.");
+      } else if (action === "suggest-reply") {
+        const request = new AbortController();
+        suggestionRequest.current = request;
+        const result = await runJob<{ suggested_reply: string }>("reply_suggestion", { comment_id: comment.id }, (job) => {
+          setWorking(job.status === "queued" ? "Suggestion queued…" : "Generating suggestion…");
+        }, request.signal);
+        setDraft(result.suggested_reply);
+        setSavedDraft(result.suggested_reply);
+        setNotice("Suggestion saved. Review it before sending.");
+      } else if (action === "replied" || action === "not_replied") {
+        await apiPostJson(path + "/reconcile", {
+          checked_on_facebook: true, outcome: action, platform_reply_id: action === "replied" ? platformId.trim() : null,
+        });
+        setNotice(action === "replied" ? "Reply marked delivered." : "Reply returned to review.");
+        await onChange();
+      } else {
+        await apiPostJson(path + "/" + action, action === "approve-reply" ? { reply: draft.trim() } : {});
+        setNotice(action === "ignore" ? "Comment ignored." : "Reply delivered.");
+        await onChange();
+      }
+    } catch (cause) {
+      if (suggestionRequest.current?.signal.aborted) return;
+      setError(cause instanceof Error ? cause.message : "This action failed.");
+      if (action === "approve-reply") await onChange();
+    } finally {
+      suggestionRequest.current = null;
+      setBusy(false);
+      locked.current = false;
+    }
+  }
+
+  return (
+    <article className="panel space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="break-words font-medium">{comment.author || "Facebook user"}</h3>
+          <p className="mt-1 text-xs text-white/60">Post #{comment.post_id} · {formatWhen(comment.created_at, zone)}</p>
+        </div>
+        <span className="status-pill">{comment.reply_status} · {comment.sentiment || "unclassified"}</span>
+      </div>
+      <p className="whitespace-pre-wrap break-words text-sm">{comment.content}</p>
+      <p className="text-xs text-white/50">{comment.like_count} likes{comment.pinned ? " · pinned" : ""}</p>
+      {comment.reply_error ? <p className="break-words text-sm text-rose-200">{comment.reply_error}</p> : null}
+      {comment.reply_status === "replying" && comment.reply_started_at ? (
+        <p role="status" className="text-xs text-white/60">Sending since {formatWhen(comment.reply_started_at, zone)}.</p>
+      ) : null}
+      {editable.has(comment.reply_status) ? (
+        <>
+          <label className="block text-sm">Reply draft
+            <textarea className="field mt-2" rows={4} maxLength={5000} value={draft} disabled={busy} onChange={(event) => setDraft(event.target.value)} placeholder="Generate a suggestion or write a reply…" />
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <button className="action" disabled={busy} onClick={() => {
+              if (!dirty || window.confirm("Replace this unsaved reply draft?")) void run("suggest-reply");
+            }}>Suggest reply</button>
+            <button className="action" disabled={busy || !dirty} onClick={() => void run("save")}>Save draft</button>
+            <button className="action action-primary" disabled={busy || !draft.trim()} onClick={() => {
+              if (window.confirm("Send this reviewed reply to Facebook?")) void run("approve-reply");
+            }}>Approve and send</button>
+            <button className="action" disabled={busy} onClick={() => void run("ignore")}>Ignore</button>
+          </div>
+        </>
+      ) : null}
+      {comment.reply_status === "uncertain" ? (
+        <div className="space-y-3 rounded-xl border border-amber-300/25 bg-amber-300/5 p-4">
+          <p className="text-sm">Facebook may have received the reply. Check the conversation before resolving delivery.</p>
+          <label className="flex min-h-11 items-center gap-3 text-sm">
+            <input type="checkbox" checked={checked} onChange={(event) => setChecked(event.target.checked)} />I checked the Facebook conversation
+          </label>
+          <label className="block text-sm">Facebook reply ID<input className="field mt-1" value={platformId} onChange={(event) => setPlatformId(event.target.value)} placeholder="Required for a delivered reply" /></label>
+          <div className="flex flex-wrap gap-2">
+            <button className="action" disabled={!checked || !platformId.trim() || busy} onClick={() => void run("replied")}>Confirm replied</button>
+            <button className="action" disabled={!checked || busy} onClick={() => void run("not_replied")}>Confirm unsent and return to review</button>
+          </div>
+        </div>
+      ) : null}
+      {comment.reply_status === "replied" ? <p className="whitespace-pre-wrap break-words text-sm text-white/65">Sent: {comment.approved_reply || comment.suggested_reply || "Reply delivered"}</p> : null}
+      {comment.reply_status === "skipped" ? <p className="text-sm text-white/65">This comment is ignored.</p> : null}
+      {busy ? <p role="status" className="text-sm text-white/65">{working}</p> : null}
+      {notice ? <p role="status" className="text-sm text-emerald-100">{notice}</p> : null}
+      {error ? <p role="alert" className="text-sm text-rose-200">{error}</p> : null}
+    </article>
+  );
 }
-export function CommentsClient(){
-const[rows,setRows]=useState<CommentRow[]>([]),[loading,setLoading]=useState(false),[err,setErr]=useState(""),[drafts,setDrafts]=useState<Record<number,string>>({}),[busy,setBusy]=useState<Record<number,boolean>>({}),[status,setStatus]=useState(""),[search,setSearch]=useState(""),[query,setQuery]=useState(""),[offset,setOffset]=useState(0),[zone,setZone]=useState("America/New_York"),[notice,setNotice]=useState("");
-useEffect(()=>{apiGetJson<{timezone?:string}>("/auth/me").then(u=>setZone(u.timezone||"America/New_York")).catch(()=>{})},[]);
-const refresh=useCallback(async()=>{setLoading(true);setErr("");try{const qs=new URLSearchParams({q:query,offset:String(offset),limit:"20"});if(status)qs.set("status",status);const data=await apiGetJson<CommentRow[]>("/comments?"+qs);setRows(data);setDrafts(prev=>{const next={...prev};for(const c of data)if(next[c.id]==null)next[c.id]=c.suggested_reply||"";return next})}catch(e){setErr(e instanceof Error?e.message:"Could not load comments")}finally{setLoading(false)}},[status,query,offset]);
-useEffect(()=>{void refresh()},[refresh]);
-async function act(comment:CommentRow,action:"suggest-reply"|"approve-reply"|"ignore"){setBusy(b=>({...b,[comment.id]:true}));setErr("");setNotice("");try{const data=await apiPostJson<{suggested_reply?:string;reply_status?:string}>("/comments/"+comment.id+"/"+action,action==="approve-reply"?{reply:(drafts[comment.id]||"").trim()}:{});if(action==="suggest-reply")setDrafts(d=>({...d,[comment.id]:data.suggested_reply||""}));else{setNotice(action==="ignore"?"Comment ignored":"Reply processing updated. Check its delivery status below.");await refresh()}}catch(e){setErr(e instanceof Error?e.message:"Action failed");if(action==="approve-reply")await refresh()}finally{setBusy(b=>({...b,[comment.id]:false}))}}
-return <section className="space-y-4" aria-label="Comment inbox"><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-semibold">Comment inbox</h2><button className="action" onClick={()=>void refresh()} disabled={loading}>Refresh</button></div><form className="flex flex-wrap gap-2" onSubmit={e=>{e.preventDefault();setQuery(search);setOffset(0)}}><label className="sr-only" htmlFor="comment-query">Search comments</label><input id="comment-query" className="field min-w-0 flex-1" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search comments…"/><label className="sr-only" htmlFor="comment-status">Delivery status</label><select id="comment-status" className="field w-auto" value={status} onChange={e=>{setStatus(e.target.value);setOffset(0)}}><option value="">All statuses</option>{["pending","review","replying","replied","failed","uncertain","skipped"].map(s=><option key={s}>{s}</option>)}</select><button className="action">Search</button></form><p className="text-xs text-white/60">Times shown in {zone}. Review each reply before approving it. Uncertain replies require a Facebook check.</p>{err?<p role="alert" className="panel text-sm text-rose-200">{err}</p>:null}{notice?<p role="status" className="text-sm text-emerald-100">{notice}</p>:null}{loading?<p role="status" className="panel text-sm">Loading comments…</p>:rows.length?<div className="space-y-4">{rows.map(c=>{const canAct=actionable.has(c.reply_status),isBusy=Boolean(busy[c.id]);return <article className="panel space-y-4" key={c.id}><div className="flex flex-wrap items-start justify-between gap-3"><div className="min-w-0"><h3 className="break-words font-medium">{c.author||"Facebook user"}</h3><p className="mt-1 text-xs text-white/60">Post #{c.post_id} · {formatWhen(c.created_at,zone)}</p></div><span className="status-pill">{c.reply_status} · {c.sentiment||"unclassified"}</span></div><p className="whitespace-pre-wrap break-words text-sm">{c.content}</p><p className="text-xs text-white/50">{c.like_count} likes{c.pinned?" · pinned":""}</p>{c.reply_error?<p className="break-words text-sm text-rose-200">{c.reply_error}</p>:null}{c.reply_started_at?<p className="text-xs text-white/60">Delivery started {formatWhen(c.reply_started_at,zone)}</p>:null}{canAct?<><label className="block text-sm">Reply draft<textarea className="field mt-2" rows={4} value={drafts[c.id]??c.suggested_reply??""} onChange={e=>setDrafts(d=>({...d,[c.id]:e.target.value}))} placeholder="Generate a suggestion or write a reply…"/></label><div className="flex flex-wrap gap-2"><button className="action" disabled={isBusy} onClick={()=>void act(c,"suggest-reply")}>{isBusy?"Working…":"Suggest reply"}</button><button className="action action-primary" disabled={isBusy||!(drafts[c.id]||"").trim()} onClick={()=>{if(window.confirm("Send this reviewed reply to Facebook?"))void act(c,"approve-reply")}}>Approve and send</button><button className="action" disabled={isBusy} onClick={()=>void act(c,"ignore")}>Ignore</button></div></>:c.reply_status==="uncertain"?<Recovery comment={c} onDone={()=>void refresh()}/>:c.reply_status==="replying"?<p role="status" className="text-sm text-amber-100">Reply delivery is in progress. Refresh to see the result.</p>:<p className="whitespace-pre-wrap break-words text-sm text-white/65">{c.reply_status==="replied"?"Sent: "+(c.approved_reply||c.suggested_reply||"Reply delivered"):"This comment is ignored. No reply will be sent."}</p>}</article>})}</div>:<div className="panel text-sm text-white/65">No comments match this view.</div>}<div className="flex items-center justify-between gap-3"><button className="action" disabled={!offset||loading} onClick={()=>setOffset(Math.max(0,offset-20))}>Previous</button><span className="text-xs text-white/60">Page {offset/20+1}</span><button className="action" disabled={rows.length<20||loading} onClick={()=>setOffset(offset+20)}>Next</button></div></section>
+
+export function CommentsClient({ zone, initialStatus }: { zone: string; initialStatus: string }) {
+  const [rows, setRows] = useState<Comment[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState(statuses.includes(initialStatus) ? initialStatus : "");
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [offset, setOffset] = useState(0);
+
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    setError("");
+    try {
+      const params = new URLSearchParams({ q: query, offset: String(offset), limit: String(pageSize) });
+      if (status) params.set("status", status);
+      const data = await apiGetJson<Comment[]>("/comments?" + params, { signal });
+      if (!signal?.aborted) setRows(data);
+    } catch (cause) {
+      if (!signal?.aborted) setError(cause instanceof Error ? cause.message : "Could not load comments.");
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, [offset, query, status]);
+
+  useEffect(() => {
+    const request = new AbortController();
+    void refresh(request.signal);
+    return () => request.abort();
+  }, [refresh]);
+
+  return (
+    <section className="space-y-4" aria-label="Comment inbox">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-lg font-semibold">Comment inbox</h2>
+        <button className="action" onClick={() => void refresh()} disabled={loading}>Refresh</button>
+      </div>
+      <form className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto_auto]" onSubmit={(event) => {
+        event.preventDefault();
+        setQuery(search);
+        setOffset(0);
+      }}>
+        <label className="sr-only" htmlFor="comment-query">Search comments</label>
+        <input id="comment-query" className="field" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search comments…" />
+        <label className="sr-only" htmlFor="comment-status">Delivery status</label>
+        <select id="comment-status" className="field" value={status} onChange={(event) => {
+          setStatus(event.target.value);
+          setOffset(0);
+        }}>
+          <option value="">All statuses</option>
+          {statuses.map((value) => <option key={value}>{value}</option>)}
+        </select>
+        <button className="action">Search</button>
+      </form>
+      <p className="text-xs text-white/60">Times shown in {zone}.</p>
+      {error ? <p role="alert" className="panel text-sm text-rose-200">{error}</p> : null}
+      {loading ? <p role="status" className="panel text-sm">Loading comments…</p> : null}
+      {!loading && !error && !rows.length ? <p className="panel text-sm text-white/65">No comments match this view.</p> : null}
+      {rows.map((comment) => <CommentCard comment={comment} zone={zone} key={comment.id} onChange={refresh} />)}
+      <div className="flex items-center justify-between gap-3">
+        <button className="action" disabled={!offset || loading} onClick={() => setOffset(Math.max(0, offset - pageSize))}>Previous</button>
+        <span className="text-xs text-white/60">Page {offset / pageSize + 1}</span>
+        <button className="action" disabled={rows.length < pageSize || loading} onClick={() => setOffset(offset + pageSize)}>Next</button>
+      </div>
+    </section>
+  );
 }

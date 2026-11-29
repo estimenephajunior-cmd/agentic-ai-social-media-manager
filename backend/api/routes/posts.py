@@ -20,7 +20,9 @@ router = APIRouter()
 
 
 def post_response(post: Post) -> PostResponse:
-    return PostResponse(**{field: getattr(post, field) for field in PostResponse.model_fields})
+    values = {field: getattr(post, field) for field in PostResponse.model_fields}
+    values['media_urls'] = values['media_urls'] or []
+    return PostResponse(**values)
 
 
 @router.get("/{post_id}", response_model=PostResponse)
@@ -146,27 +148,11 @@ def create_post(payload: PostCreateRequest, db: Session = Depends(get_db)) -> Po
         if existing and existing.request_fingerprint == fingerprint:
             return post_response(existing)
         raise HTTPException(409, "Post creation conflicted; refresh before retrying") from None
-    db.refresh(post)
-
     if payload.publish_now:
         dispatch_post(post.id)
 
-    return PostResponse(
-        revision=post.revision,
-        id=post.id,
-        agent_id=post.agent_id,
-        page_id=post.page_id,
-        content=post.content,
-        media_url=post.media_url,
-        media_urls=post.media_urls or [],
-        content_type=post.content_type,
-        post_status=post.post_status,
-        error_message=getattr(post, "error_message", None),
-        approved=bool(post.approved),
-        approved_at=post.approved_at,
-        scheduled_time=post.scheduled_time,
-        published_time=post.published_time,
-    )
+    db.refresh(post)
+    return post_response(post)
 
 
 @router.patch("/{post_id}", response_model=PostResponse)
@@ -211,29 +197,15 @@ def update_post(post_id: int, payload: PostUpdateRequest, db: Session = Depends(
         raise HTTPException(status_code=400, detail="Approve the post before queueing")
     if post.post_status in {"queued", "scheduled"} and post.approved:
         _validate_content(post, db)
-    else:
+    elif {'media_url', 'media_urls'} & payload.model_fields_set:
         _validate_media(post, db)
     _commit_edit(db, post, old_status)
 
     if post.post_status == "queued":
         dispatch_post(post.id)
+        db.refresh(post)
 
-    return PostResponse(
-        revision=post.revision,
-        id=post.id,
-        agent_id=post.agent_id,
-        page_id=post.page_id,
-        content=post.content,
-        media_url=post.media_url,
-        media_urls=post.media_urls or [],
-        content_type=post.content_type,
-        post_status=post.post_status,
-        error_message=getattr(post, "error_message", None),
-        approved=bool(post.approved),
-        approved_at=post.approved_at,
-        scheduled_time=post.scheduled_time,
-        published_time=post.published_time,
-    )
+    return post_response(post)
 
 
 @router.post("/{post_id}/approve")

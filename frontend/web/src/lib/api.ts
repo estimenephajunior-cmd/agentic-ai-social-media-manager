@@ -1,8 +1,16 @@
 export type SessionUser = { id: number; email: string; is_admin: boolean; timezone: string; daily_text_limit: number; daily_image_limit: number };
 
-// Public address is only for media URLs. Browser API requests use our same-origin proxy.
+// Keep private previews on the same origin so the browser sends its session.
 export function apiBaseUrl() {
-  return process.env.NEXT_PUBLIC_API_BASE_URL || "/api/backend";
+  return "/api/backend";
+}
+
+export function mediaPreviewUrl(value: string): string {
+  try {
+    const path = new URL(value, "https://preview.invalid").pathname;
+    if (path.startsWith("/media-files/")) return `${apiBaseUrl()}${path}`;
+  } catch { /* The image element will show its fallback. */ }
+  return value;
 }
 
 let currentUser: Promise<SessionUser> | null = null;

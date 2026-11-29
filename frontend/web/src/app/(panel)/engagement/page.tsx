@@ -206,7 +206,6 @@ export default async function EngagementPage() {
                   <option value="like">Like</option>
                   <option value="follow">Follow</option>
                   <option value="share">Share</option>
-                  <option value="group_post">Group Post (Not Implemented)</option>
                 </select>
               </label>
 

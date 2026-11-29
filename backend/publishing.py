@@ -94,7 +94,7 @@ def publish_prepared_post(post_id: int) -> dict:
             max_chars = 63206
         if len(post.content or "") > max_chars:
             issues.append("content_too_long")
-        if not agent or agent.status != "active" or not page or page.platform != "facebook" or issues or not (post.content or "").strip():
+        if not agent or agent.status != "active" or not page or agent.user_id != page.user_id or agent.page_id != page.id or page.platform != "facebook" or issues or not (post.content or "").strip():
             post.post_status = "failed"
             post.error_message = "Publishing blocked: inactive agent, invalid page, empty content or guardrails"
             db.commit()
@@ -132,10 +132,10 @@ def publish_prepared_post(post_id: int) -> dict:
             platform_id = require_object_id(result)
         except Exception as exc:
             post.post_status = "failed" if isinstance(exc, FacebookAPIError) else "uncertain"
-            post.error_message = str(exc)
+            post.error_message = 'Facebook rejected this post. Check the Page connection and post format.' if isinstance(exc, FacebookAPIError) else 'Delivery could not be confirmed. Check Facebook before reconciling.'
             db.commit()
             logger.warning("Publishing post %s ended in %s", post_id, post.post_status)
-            return {"ok": False, "error": str(exc), "status": post.post_status}
+            return {"ok": False, "error": post.error_message, "status": post.post_status}
         post.platform_post_id = platform_id
         post.post_status = "published"
         post.published_time = datetime.now(timezone.utc)

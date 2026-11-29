@@ -1,34 +1,37 @@
 from __future__ import annotations
 
 import json
-import mimetypes
 from pathlib import Path
 import sys
-from urllib.parse import urlparse
+from functools import partial
 
 from config.settings import settings
 
 from backend.integrations.facebook.mcp_client import FacebookMCPClient, FacebookMCPConfig
 from backend.models.page import Page
 from backend.security.crypto import decrypt_token
-from backend.integrations.facebook.results import decode_result, require_object_id
+from backend.integrations.facebook.credentials import record_credential_issue
+from backend.integrations.facebook.results import FacebookAPIError, FacebookCredentialError, decode_result, require_object_id
+
+
+def _decode_graph_write(response, page_id: int, encrypted_token: str):
+    if response.status_code >= 500:
+        raise RuntimeError("Facebook write outcome could not be confirmed")
+    try:
+        value = decode_result(response.json())
+    except FacebookCredentialError:
+        record_credential_issue(page_id, encrypted_token)
+        raise
+    except ValueError:
+        raise RuntimeError("Facebook did not return a recognizable write result") from None
+    if response.status_code >= 300:
+        raise FacebookAPIError("Facebook rejected the write")
+    return value
 
 
 def _is_local_media_url(url: str) -> bool:
     from backend.security.media import private_key
     return private_key(url) is not None
-
-
-def _legacy_is_local_media_url(url: str) -> bool:
-    u = (url or "").strip()
-    if not u:
-        return False
-    if u.startswith("/media-files/"):
-        return True
-    p = urlparse(u)
-    if p.scheme in {"http", "https"} and (p.hostname in {"localhost", "127.0.0.1"}):
-        return (p.path or "").startswith("/media-files/")
-    return False
 
 
 def _read_local_media_bytes(url: str) -> tuple[bytes, str]:
@@ -39,25 +42,6 @@ def _read_local_media_bytes(url: str) -> tuple[bytes, str]:
     return read_media(key)
 
 
-def _legacy_read_local_media_bytes(url: str) -> tuple[bytes, str]:
-    u = (url or "").strip()
-    p = urlparse(u)
-    path = p.path if p.scheme in {"http", "https"} else u
-    if not path.startswith("/media-files/"):
-        raise RuntimeError("Not a local media-files URL")
-    rel = path.removeprefix("/media-files/").lstrip("/").replace("\\", "/").replace("..", "_")
-    fs_path = (Path(settings.media_local_dir) / rel).resolve()
-    root = Path(settings.media_local_dir).resolve()
-    if root not in fs_path.parents and fs_path != root:
-        raise RuntimeError("Invalid media path")
-    data = fs_path.read_bytes()
-    mime = mimetypes.guess_type(str(fs_path))[0] or "application/octet-stream"
-    if mime == "application/octet-stream":
-        # Best effort: default to PNG for images; Facebook accepts common image types.
-        mime = "image/png"
-    return data, mime
-
-
 async def _graph_post_photo_bytes(*, page: Page, image_bytes: bytes, mime_type: str, caption: str) -> dict:
     """
     Upload a photo directly to Facebook Graph API using multipart upload.
@@ -66,7 +50,8 @@ async def _graph_post_photo_bytes(*, page: Page, image_bytes: bytes, mime_type: 
     import anyio
     import requests
 
-    access_token = decrypt_token(page.access_token)
+    encrypted_token = page.access_token
+    access_token = decrypt_token(encrypted_token)
     version = (settings.facebook_graph_api_version or "v23.0").strip()
     url = f"https://graph.facebook.com/{version}/{page.page_id}/photos"
 
@@ -76,15 +61,9 @@ async def _graph_post_photo_bytes(*, page: Page, image_bytes: bytes, mime_type: 
             data={"caption": caption, "published": "true", "access_token": access_token},
             files={"source": ("image", image_bytes, mime_type)},
             timeout=90,
+            allow_redirects=False,
         )
-        try:
-            j = resp.json()
-        except ValueError:
-            raise RuntimeError(f"Facebook Graph non-JSON response: {resp.status_code} {resp.text[:2000]}")
-        j = decode_result(j)
-        if resp.status_code >= 400:
-            raise RuntimeError("Facebook photo upload failed")
-        return decode_result(j)
+        return _decode_graph_write(resp, page.id, encrypted_token)
 
     return await anyio.to_thread.run_sync(_do)
 
@@ -107,7 +86,8 @@ async def _graph_upload_photo_unpublished(
     if not image_bytes and not image_url:
         raise RuntimeError("Must provide image_bytes or image_url")
 
-    access_token = decrypt_token(page.access_token)
+    encrypted_token = page.access_token
+    access_token = decrypt_token(encrypted_token)
     version = (settings.facebook_graph_api_version or "v23.0").strip()
     url = f"https://graph.facebook.com/{version}/{page.page_id}/photos"
 
@@ -120,19 +100,8 @@ async def _graph_upload_photo_unpublished(
             assert image_bytes is not None
             files = {"source": ("image", image_bytes, mime_type or "image/png")}
 
-        resp = requests.post(url, data=data, files=files, timeout=90)
-        try:
-            j = resp.json()
-        except ValueError:
-            raise RuntimeError(f"Facebook Graph non-JSON response: {resp.status_code} {resp.text[:2000]}")
-        j = decode_result(j)
-        if resp.status_code >= 400:
-            raise RuntimeError("Facebook unpublished photo upload failed")
-        j = decode_result(j)
-        pid = j.get("id")
-        if not pid:
-            raise RuntimeError(f"Facebook Graph create unpublished photo missing id: {j}")
-        return str(pid)
+        resp = requests.post(url, data=data, files=files, timeout=90, allow_redirects=False)
+        return require_object_id(_decode_graph_write(resp, page.id, encrypted_token))
 
     return await anyio.to_thread.run_sync(_do)
 
@@ -146,43 +115,14 @@ async def _graph_create_photo_story(*, page: Page, photo_id: str) -> dict:
     import anyio
     import requests
 
-    access_token = decrypt_token(page.access_token)
+    encrypted_token = page.access_token
+    access_token = decrypt_token(encrypted_token)
     version = (settings.facebook_graph_api_version or "v23.0").strip()
     url = f"https://graph.facebook.com/{version}/{page.page_id}/photo_stories"
 
-    def _is_transient_error(j: dict) -> bool:
-        # Graph sometimes returns transient OAuthException code=2 / "Service temporarily unavailable".
-        err = j.get("error") if isinstance(j, dict) else None
-        if not isinstance(err, dict):
-            return False
-        try:
-            code = int(err.get("code") or 0)
-        except Exception:
-            code = 0
-        msg = str(err.get("message") or "").lower()
-        return code == 2 or ("temporarily unavailable" in msg)
-
     def _do() -> dict:
-        last_j: dict | None = None
-        last_status: int | None = None
-        for attempt in range(4):
-            resp = requests.post(url, data={"photo_id": photo_id, "access_token": access_token}, timeout=90)
-            last_status = resp.status_code
-            try:
-                j = resp.json()
-            except ValueError:
-                raise RuntimeError(f"Facebook Graph non-JSON response: {resp.status_code} {resp.text[:2000]}")
-            last_j = j if isinstance(j, dict) else {"data": j}
-            if resp.status_code < 400:
-                return decode_result(last_j)
-            if _is_transient_error(last_j) and attempt < 3:
-                import time
-
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            decode_result(last_j)
-            raise RuntimeError("Facebook Story creation failed")
-        raise RuntimeError(f"Facebook Graph create photo story error: {last_status} {last_j}")
+        resp = requests.post(url, data={"photo_id": photo_id, "access_token": access_token}, timeout=90, allow_redirects=False)
+        return _decode_graph_write(resp, page.id, encrypted_token)
 
     return await anyio.to_thread.run_sync(_do)
 
@@ -191,20 +131,14 @@ async def _graph_create_comment(*, page: Page, object_id: str, message: str) -> 
     import anyio
     import requests
 
-    access_token = decrypt_token(page.access_token)
+    encrypted_token = page.access_token
+    access_token = decrypt_token(encrypted_token)
     version = (settings.facebook_graph_api_version or "v23.0").strip()
     url = f"https://graph.facebook.com/{version}/{object_id}/comments"
 
     def _do() -> dict:
-        resp = requests.post(url, data={"message": message, "access_token": access_token}, timeout=60)
-        try:
-            j = resp.json()
-        except ValueError:
-            raise RuntimeError(f"Facebook Graph non-JSON response: {resp.status_code} {resp.text[:2000]}")
-        j = decode_result(j)
-        if resp.status_code >= 400:
-            raise RuntimeError("Facebook comment creation failed")
-        return decode_result(j)
+        resp = requests.post(url, data={"message": message, "access_token": access_token}, timeout=60, allow_redirects=False)
+        return _decode_graph_write(resp, page.id, encrypted_token)
 
     return await anyio.to_thread.run_sync(_do)
 
@@ -250,12 +184,12 @@ class FacebookHybridClient:
             ids.append(photo_id)
         def publish():
             version = settings.facebook_graph_api_version or "v23.0"
-            data = {"message": caption, "access_token": decrypt_token(self._page.access_token)}
+            encrypted_token = self._page.access_token
+            data = {"message": caption, "access_token": decrypt_token(encrypted_token)}
             for index, photo_id in enumerate(ids):
                 data[f"attached_media[{index}]"] = json.dumps({"media_fbid": photo_id})
-            response = requests.post(f"https://graph.facebook.com/{version}/{self._page.page_id}/feed", data=data, timeout=90)
-            result = decode_result(response.json())
-            response.raise_for_status()
+            response = requests.post(f"https://graph.facebook.com/{version}/{self._page.page_id}/feed", data=data, timeout=90, allow_redirects=False)
+            result = _decode_graph_write(response, self._page.id, encrypted_token)
             require_object_id(result)
             return result
         return await anyio.to_thread.run_sync(publish)
@@ -320,5 +254,5 @@ def build_facebook_mcp_client(page: Page) -> FacebookMCPClient:
         cwd=cwd,
         graph_version=settings.facebook_graph_api_version,
     )
-    mcp = FacebookMCPClient(cfg)
+    mcp = FacebookMCPClient(cfg, on_credential_error=partial(record_credential_issue, page.id, page.access_token))
     return FacebookHybridClient(mcp=mcp, page=page)  # type: ignore[return-value]

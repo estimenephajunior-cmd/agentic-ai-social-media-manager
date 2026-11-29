@@ -4,11 +4,11 @@ from pydantic import BaseModel, Field
 
 
 class PageConnectRequest(BaseModel):
-    user_id: int = Field(..., description="Owner user id (MVP: no auth yet)")
+    user_id: int = Field(..., description="Signed-in account ID")
     platform: str = Field("facebook", description="Platform name, e.g. facebook")
-    page_id: str
-    access_token: str
-    page_name: str | None = None
+    page_id: str = Field(pattern=r'^\d{1,32}$')
+    access_token: str = Field(min_length=1, max_length=8192)
+    page_name: str | None = Field(default=None, max_length=255)
 
 
 class PageResponse(BaseModel):
@@ -20,7 +20,7 @@ class PageResponse(BaseModel):
 
 
 class FacebookDiscoverRequest(BaseModel):
-    user_access_token: str = Field(..., description="Facebook user access token (not stored)")
+    user_access_token: str = Field(min_length=1, max_length=8192, description="Facebook user access token (not stored)")
 
 
 class FacebookDiscoveredPage(BaseModel):
@@ -44,9 +44,9 @@ class FacebookDiscoverGroupsResponse(BaseModel):
 
 
 class FacebookConnectFromUserTokenRequest(BaseModel):
-    user_id: int = Field(..., description="Owner user id (MVP: no auth yet)")
-    user_access_token: str = Field(..., description="Facebook user access token (not stored)")
-    page_ids: list[str] | None = Field(None, description="If omitted, connect all discovered pages")
+    user_id: int = Field(..., description="Signed-in account ID")
+    user_access_token: str = Field(min_length=1, max_length=8192, description="Facebook user access token (not stored)")
+    page_ids: list[str] | None = Field(None, max_length=2000, description="If omitted, connect all discovered pages")
 
 
 class FacebookConnectGroupsFromUserTokenRequest(BaseModel):

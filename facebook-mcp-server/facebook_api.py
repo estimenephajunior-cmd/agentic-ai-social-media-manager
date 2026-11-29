@@ -26,25 +26,35 @@ class FacebookAPI:
         req_params["access_token"] = PAGE_ACCESS_TOKEN
 
         try:
-            response = self._session.request(method, url, params=req_params, json=json, timeout=timeout_s)
+            response = self._session.request(method, url, params=req_params, json=json, timeout=timeout_s, allow_redirects=False)
         except requests.RequestException:
             # A timeout can happen after Graph accepted a write. Preserve that
             # uncertainty across MCP without returning a URL containing tokens.
             return {"ok": False, "ambiguous": method.upper() not in {"GET", "HEAD"},
                     "error": {"message": "Network error calling Facebook Graph API."}}
 
-        # Facebook usually returns JSON even for errors, but be defensive.
         try:
-            data: dict[str, Any] = response.json()
+            data = response.json()
         except ValueError:
-            data = {"message": response.text}
+            data = None
 
-        if not response.ok:
+        provider_error = data.get("error") if isinstance(data, dict) else None
+        if not 200 <= response.status_code < 300 or not isinstance(data, dict) or provider_error:
+            # Preserve structured rejection evidence without forwarding raw
+            # provider payloads or URLs that may contain credentials.
+            error: dict[str, Any] = {"message": "Facebook Graph rejected the request."}
+            if isinstance(provider_error, dict):
+                for field in ("code", "error_subcode"):
+                    value = provider_error.get(field)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        error[field] = value
+            invalid_success = 200 <= response.status_code < 300 and not isinstance(data, dict)
             return {
                 "ok": False,
                 "status_code": response.status_code,
-                "ambiguous": response.status_code >= 500 and method.upper() not in {"GET", "HEAD"},
-                "error": data.get("error", data),
+                "ambiguous": (response.status_code >= 500 or invalid_success)
+                and method.upper() not in {"GET", "HEAD"},
+                "error": error,
             }
 
         # Preserve the original response shape for successful calls.
@@ -71,10 +81,10 @@ class FacebookAPI:
         )
         return self._request("GET", f"{post_id}/comments", {"fields": fields}) 
 
-    def get_comment_count(self, post_id: str) -> int:
+    def get_comment_count(self, post_id: str) -> int | dict[str, Any]:
         data = self._request("GET", post_id, {"fields": "comments.limit(0).summary(true)"})
         if data.get("ok") is False or data.get("error"):
-            raise RuntimeError("Facebook rejected comment count collection")
+            return data
         return int(data.get("comments", {}).get("summary", {}).get("total_count", 0))
 
     def delete_post(self, post_id: str) -> dict[str, Any]:
@@ -128,18 +138,23 @@ class FacebookAPI:
         }
         return self._request("POST", f"{PAGE_ID}/feed", params)
 
-    def get_page_fan_count(self) -> int:
+    def get_page_fan_count(self) -> int | dict[str, Any]:
         if not PAGE_ID:
-            return 0
+            return {"ok": False, "error": {"message": "Facebook Page ID is missing"}}
         data = self._request("GET", f"{PAGE_ID}", {"fields": "fan_count"})
         if data.get("ok") is False or data.get("error"):
-            raise RuntimeError("Facebook rejected follower count collection")
-        return data.get("fan_count", 0)
+            return data
+        return data.get("fan_count", {"ok": False, "error": {"message": "Page likes were unavailable"}})
 
-    def get_post_share_count(self, post_id: str) -> int:
+    def get_page_audience_counts(self) -> dict[str, Any]:
+        if not PAGE_ID:
+            return {"ok": False, "error": {"message": "Facebook Page ID is missing"}}
+        return self._request("GET", PAGE_ID, {"fields": "fan_count,followers_count"})
+
+    def get_post_share_count(self, post_id: str) -> int | dict[str, Any]:
         data = self._request("GET", f"{post_id}", {"fields": "shares"})
         if data.get("ok") is False or data.get("error"):
-            raise RuntimeError("Facebook rejected share count collection")
+            return data
         return data.get("shares", {}).get("count", 0)
 
     def like_object(self, object_id: str) -> dict[str, Any]:

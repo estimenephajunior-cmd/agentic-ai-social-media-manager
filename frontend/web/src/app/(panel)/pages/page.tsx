@@ -12,12 +12,9 @@ type PageConn = {
 
 export default async function PagesPage() {
   const userId = Number(process.env.NEXT_PUBLIC_DEMO_USER_ID || 1);
-  let pages: PageConn[] = [];
-  try {
-    pages = await apiGetJson<PageConn[]>(`/pages?user_id=${userId}`);
-  } catch {
-    pages = [];
-  }
+  const connections = await apiGetJson<PageConn[]>(`/pages?user_id=${userId}`);
+  const pages = connections.filter((connection) => connection.platform === "facebook");
+  const retired = connections.filter((connection) => connection.platform === "facebook_group").length;
 
   return (
     <div className="space-y-7">
@@ -26,55 +23,25 @@ export default async function PagesPage() {
         right={
           <Link
             href="/pages/connect"
-            className="inline-flex items-center justify-center rounded-xl border border-white/10 bg-white/5 px-4 py-2 text-sm font-medium transition hover:bg-white/10"
+            className="action action-primary"
           >
             Connect
           </Link>
         }
       />
 
-      <div className="rounded-2xl border border-white/10 bg-white/5">
-        <div className="border-b border-white/10 px-5 py-4 text-sm text-white/70">
-          Connected pages & groups ({pages.length})
-        </div>
-        <div className="overflow-x-auto">
-          <table className="min-w-[780px] w-full text-left text-sm">
-            <thead className="text-xs text-white/55">
-              <tr>
-                <th className="px-5 py-3 font-medium">Platform</th>
-                <th className="px-5 py-3 font-medium">Name</th>
-                <th className="px-5 py-3 font-medium">ID</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/10">
-              {pages.map((p) => (
-                <tr key={p.id} className="text-white/80">
-                  <td className="px-5 py-4 text-xs text-white/70">{p.platform}</td>
-                  <td className="px-5 py-4">
-                    <div className="font-medium text-white">
-                      {p.page_name || "Unnamed page"}
-                    </div>
-                    <div className="mt-1 text-xs text-white/55">
-                      Internal id: {p.id}
-                    </div>
-                  </td>
-                  <td className="px-5 py-4 font-mono text-xs text-white/65">
-                    {p.page_id}
-                  </td>
-                </tr>
-              ))}
-              {pages.length === 0 ? (
-                <tr>
-                  <td colSpan={3} className="px-5 py-10 text-sm text-white/60">
-                    No pages or groups connected yet. Use the Connect screen to
-                    discover and connect from a user token, or connect manually.
-                  </td>
-                </tr>
-              ) : null}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <p className="text-sm text-white/65">{pages.length} Facebook {pages.length === 1 ? "Page" : "Pages"} connected</p>
+      {retired > 0 ? <p className="panel text-sm text-amber-200">{retired} earlier {retired === 1 ? "connection is" : "connections are"} unavailable because Meta retired the Groups API.</p> : null}
+      {pages.length ? (
+        <ul className="grid gap-4 md:grid-cols-2">
+          {pages.map((page) => (
+            <li key={page.id} className="panel min-w-0">
+              <h2 className="break-words text-base font-medium">{page.page_name || "Unnamed Page"}</h2>
+              <p className="mt-2 break-all text-sm text-white/65">Facebook Page ID {page.page_id}</p>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="panel text-sm text-white/65">Connect a Facebook Page to create an agent and schedule posts.</p>}
     </div>
   );
 }

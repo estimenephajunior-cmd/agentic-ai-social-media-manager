@@ -219,7 +219,7 @@ def veo_download_and_store(payload: VeoDownloadAndStoreRequest, db: Session = De
             finally:
                 db.close()
         else:
-            key = f"misc/veo/{uuid.uuid4().hex}.mp4"
+            key = f"user_{db.info['tenant_id']}/misc/veo/{uuid.uuid4().hex}.mp4"
             url = st.put_bytes(key=key, data=video_bytes, content_type="video/mp4")
 
         return VeoDownloadAndStoreResponse(asset_id=asset_id, url=url, bytes_len=len(video_bytes), video_uri=video_uri)

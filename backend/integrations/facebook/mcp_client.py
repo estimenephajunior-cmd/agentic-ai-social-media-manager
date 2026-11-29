@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from backend.integrations.facebook.results import decode_result
+from backend.integrations.facebook.results import FacebookCredentialError, decode_result
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import anyio
 from mcp.client.session import ClientSession
@@ -28,12 +28,18 @@ class FacebookMCPClient:
     We spawn the MCP server as a subprocess (stdio transport) and call tools via MCP.
     """
 
-    def __init__(self, cfg: FacebookMCPConfig) -> None:
+    def __init__(self, cfg: FacebookMCPConfig, on_credential_error: Callable[[], None] | None = None) -> None:
         self._cfg = cfg
+        self._on_credential_error = on_credential_error
 
     async def _call_tool(self, tool_name: str, arguments: Optional[dict[str, Any]] = None) -> Any:
-        with anyio.fail_after(90):
-            return await self._call_tool_unbounded(tool_name, arguments)
+        try:
+            with anyio.fail_after(90):
+                return await self._call_tool_unbounded(tool_name, arguments)
+        except FacebookCredentialError:
+            if self._on_credential_error is not None:
+                await anyio.to_thread.run_sync(self._on_credential_error)
+            raise
 
     async def _call_tool_unbounded(self, tool_name: str, arguments: Optional[dict[str, Any]] = None) -> Any:
         server_path = str(Path(self._cfg.server_path))
@@ -45,6 +51,7 @@ class FacebookMCPClient:
                 "FACEBOOK_ACCESS_TOKEN": self._cfg.access_token,
                 "FACEBOOK_PAGE_ID": self._cfg.page_id,
                 "FACEBOOK_GRAPH_API_VERSION": self._cfg.graph_version,
+                "PYTHON_DOTENV_DISABLED": "1",
             },
         )
 
@@ -53,15 +60,15 @@ class FacebookMCPClient:
                 await session.initialize()
                 result = await session.call_tool(tool_name, arguments=arguments or {})
 
-                # FastMCP tools should return structuredContent containing JSON-serializable data.
-                if result.isError:
-                    raise RuntimeError(f"MCP tool error: {result.content}")
-
-                if result.structuredContent is not None:
-                    return decode_result(result.structuredContent)
-
-                # Fallback: return raw content (often a list of TextContent/JsonContent).
-                return decode_result(result.content)
+        # Decode outside MCP's task group so explicit Graph rejections preserve
+        # their exception type instead of being wrapped as transport failures.
+        is_error = result.is_error if hasattr(result, 'is_error') else result.isError
+        structured = result.structured_content if hasattr(result, 'structured_content') else result.structuredContent
+        if is_error:
+            raise RuntimeError("Facebook MCP tool execution failed")
+        if structured is not None:
+            return decode_result(structured)
+        return decode_result(result.content)
 
     async def post_to_facebook(self, message: str) -> dict[str, Any]:
         return await self._call_tool("post_to_facebook", {"message": message})
@@ -86,6 +93,12 @@ class FacebookMCPClient:
 
     async def get_post_insights(self, post_id: str) -> dict[str, Any]:
         return await self._call_tool("get_post_insights", {"post_id": post_id})
+
+    async def get_page_audience_counts(self) -> dict[str, int]:
+        result = await self._call_tool("get_page_audience_counts")
+        if not isinstance(result, dict):
+            raise RuntimeError('Facebook returned an invalid Page audience response')
+        return {key: value for key, value in result.items() if key in {'fan_count', 'followers_count'} and type(value) is int and value >= 0}
 
     async def get_page_fan_count(self) -> int:
         result = await self._call_tool("get_page_fan_count")

@@ -97,7 +97,7 @@ def remove_background(payload: RemoveBackgroundRequest, db: Session = Depends(ge
             finally:
                 db.close()
         else:
-            key = f"misc/stability/remove_background/{uuid.uuid4().hex}.{out_fmt}"
+            key = f"user_{db.info['tenant_id']}/misc/stability/remove_background/{uuid.uuid4().hex}.{out_fmt}"
             url = st.put_bytes(key=key, data=out_bytes, content_type=content_type)
 
         b64_img = base64.b64encode(out_bytes).decode("ascii") if payload.return_b64 else None
@@ -235,7 +235,7 @@ def replace_bg_relight_download_and_store(
             finally:
                 db.close()
         else:
-            key = f"misc/stability/replace_background_and_relight/{uuid.uuid4().hex}.{out_fmt}"
+            key = f"user_{db.info['tenant_id']}/misc/stability/replace_background_and_relight/{uuid.uuid4().hex}.{out_fmt}"
             url = st.put_bytes(key=key, data=out_bytes, content_type=content_type)
 
         b64_img = base64.b64encode(out_bytes).decode("ascii") if payload.return_b64 else None

@@ -9,6 +9,10 @@ class FacebookAPIError(RuntimeError):
     """Facebook explicitly rejected an operation (safe to show as failed)."""
 
 
+class FacebookCredentialError(FacebookAPIError):
+    """Graph rejected the token or session used for the operation."""
+
+
 def decode_result(value: Any) -> Any:
     if isinstance(value, list):
         texts = [getattr(item, "text", None) for item in value]
@@ -26,7 +30,10 @@ def decode_result(value: Any) -> Any:
         # Do not include request URLs/tokens in an API-facing exception.
         error = value.get("error") or {}
         code = error.get("code") if isinstance(error, dict) else None
-        raise FacebookAPIError(f"Facebook rejected the operation (code={code or 'unknown'})")
+        if code in (190, 102, "190", "102"):
+            raise FacebookCredentialError("Facebook rejected the Page credential. Reconnect the Page.")
+        code = code if isinstance(code, int) and not isinstance(code, bool) else "unknown"
+        raise FacebookAPIError(f"Facebook rejected the operation (code={code})")
     if value is False or value is None:
         raise FacebookAPIError("Facebook returned no successful result")
     return value

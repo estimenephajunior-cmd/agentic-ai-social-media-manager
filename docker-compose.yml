@@ -16,6 +16,7 @@ x-backend: &backend
     CELERY_ALWAYS_EAGER: "false"
     DEV_BACKGROUND_TICKS: "false"
     AUTH_COOKIE_SECURE: "true"
+    CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:?Set the HTTPS origin for the browser app}
     PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:?Set the shared gateway secret}
     TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?Set a Fernet token encryption key}
   cap_drop: [ALL]
@@ -66,7 +67,7 @@ services:
 
   migrate:
     <<: *backend
-    command: ["python", "-m", "backend.db.migrate"]
+    command: ["python", "-c", "from backend.security.production import validate_production; validate_production(); from backend.db.migrate import run_migrations; run_migrations()"]
     restart: "no"
     depends_on:
       postgres:
@@ -95,11 +96,12 @@ services:
       API_BASE_URL: http://backend:8000
       NODE_ENV: production
       PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:?Set the shared gateway secret}
+      TRUSTED_CLIENT_IP_HEADER: ${TRUSTED_CLIENT_IP_HEADER:-}
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     init: true
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     restart: unless-stopped
     depends_on:
       backend:

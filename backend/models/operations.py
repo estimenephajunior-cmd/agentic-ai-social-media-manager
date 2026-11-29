@@ -52,6 +52,14 @@ class AlertAcknowledgement(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class WorkerPulse(Base):
+    """Durable liveness evidence for each monitored periodic task."""
+
+    __tablename__ = "worker_pulses"
+    name: Mapped[str] = mapped_column(String(80), primary_key=True)
+    seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class GenerationUsage(Base):
     __tablename__ = "generation_usage"
     __table_args__ = (UniqueConstraint("user_id", "day", "kind", name="uq_usage_user_day_kind"),)

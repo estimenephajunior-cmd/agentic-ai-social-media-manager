@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from backend.db.session import get_db
 from backend.jobs import create_job, dispatch_job, serialize_job
@@ -36,8 +36,8 @@ def list_jobs(request: Request, limit: int = 50, offset: int = 0, db: Session = 
     if not 1 <= limit <= 200 or not 0 <= offset <= 100000:
         raise HTTPException(422, "Invalid pagination")
     user = require_user(request)
-    rows = db.query(Job).filter(Job.user_id == user.id).order_by(Job.created_at.desc(), Job.id.desc()).offset(offset).limit(limit).all()
-    return {"items": [serialize_job(row) for row in rows], "offset": offset, "limit": limit}
+    rows = db.query(Job).options(defer(Job.payload), defer(Job.result)).filter(Job.user_id == user.id).order_by(Job.created_at.desc(), Job.id.desc()).offset(offset).limit(limit).all()
+    return {"items": [serialize_job(row, include_result=False) for row in rows], "offset": offset, "limit": limit}
 
 
 @router.get("/{job_id}")

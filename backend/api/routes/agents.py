@@ -18,13 +18,13 @@ router = APIRouter()
 @router.post("", response_model=AgentResponse)
 def create_agent(payload: AgentCreateRequest, db: Session = Depends(get_db)) -> AgentResponse:
     page = db.get(Page, payload.page_id)
-    if not page:
-        raise HTTPException(status_code=400, detail="Invalid page_id")
+    if not page or page.platform != 'facebook':
+        raise HTTPException(status_code=400, detail="Choose a connected Facebook Page")
     if page.user_id != payload.user_id:
         raise HTTPException(status_code=403, detail="Page does not belong to user")
-    from backend.models.user import User
-    account = db.get(User, payload.user_id)
-    schedule = {'timezone': account.timezone, **payload.posting_schedule}
+    schedule = dict(payload.posting_schedule)
+    if 'timezone' not in schedule:
+        schedule['timezone_mode'] = 'account'
 
     agent = Agent(
         user_id=payload.user_id,
@@ -179,9 +179,12 @@ def update_agent(agent_id: int, payload: AgentUpdateRequest, db: Session = Depen
     if payload.status == "active":
         from backend.models.user import User
         owner = db.get(User, agent.user_id)
-        if not owner or owner.daily_text_limit <= 0 or not db.get(Page, agent.page_id):
+        page = db.get(Page, agent.page_id)
+        if not owner or owner.daily_text_limit <= 0 or not page or page.platform != 'facebook':
             raise HTTPException(400, "Complete Page connection and daily generation limits before starting")
     data = payload.model_dump(exclude_unset=True)
+    if 'posting_schedule' in data and 'timezone' not in data['posting_schedule']:
+        data['posting_schedule']['timezone_mode'] = 'account'
     for k, v in data.items():
         setattr(agent, k, v)
 

@@ -6,9 +6,10 @@ ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
-COPY backend/requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt \
-    && python -m playwright install --with-deps chromium \
+COPY backend/requirements.lock /app/requirements.lock
+RUN --mount=type=cache,target=/root/.cache/pip pip install -r /app/requirements.lock
+ARG INSTALL_CAPTURE_BROWSER=true
+RUN if [ "$INSTALL_CAPTURE_BROWSER" = true ]; then python -m playwright install --with-deps chromium; fi \
     && rm -rf /var/lib/apt/lists/*
 
 COPY backend /app/backend

@@ -7,6 +7,7 @@ export default async function AnalyticsPage() {
 
   type Overview = {
     follower_growth: { day: string; fan_count: number }[];
+    followers_series?: { day: string; followers_count: number }[];
   };
   type EngagementSeries = {
     series: {
@@ -71,7 +72,7 @@ export default async function AnalyticsPage() {
 
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <div className="lg:col-span-2">
-          <MetricLineChart title="Follower Growth" points={followerSeries} />
+          <MetricLineChart title={overview?.followers_series?.length ? "Page followers" : "Page likes"} points={overview?.followers_series?.length ? overview.followers_series.map(point => ({ x: point.day, y: point.followers_count })) : followerSeries} />
         </div>
         <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
           <div className="text-sm text-white/65">Best Content Type</div>

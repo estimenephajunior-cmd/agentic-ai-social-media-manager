@@ -73,7 +73,6 @@ export default function NewAgentPage() {
   const [maxLikesPerHour, setMaxLikesPerHour] = useState<number>(60);
   const [pinEnabled, setPinEnabled] = useState(false);
   const [pinMinLikeCount, setPinMinLikeCount] = useState<number>(3);
-  const [pinTopN, setPinTopN] = useState<number>(1);
   const [previewMode, setPreviewMode] = useState(true);
   const [forbiddenWords, setForbiddenWords] = useState("");
   const [allowDomains, setAllowDomains] = useState("");
@@ -121,7 +120,7 @@ export default function NewAgentPage() {
   const [scheduleType, setScheduleType] = useState<"frequency" | "custom">(
     "frequency",
   );
-  const [timezone, setTimezone] = useState("America/New_York");
+  const [timezone, setTimezone] = useState("");
   const [customTimes, setCustomTimes] = useState("09:00,13:00,17:00");
 
   const [submitting, setSubmitting] = useState(false);
@@ -129,21 +128,22 @@ export default function NewAgentPage() {
 
   useEffect(() => {
     let mounted = true;
-    setLoadingPages(true);
     Promise.all([
       apiGetJson<PageConn[]>(`/pages?user_id=${userId}`),
       apiGetJson<AgentTemplate[]>(`/agents?user_id=${userId}`),
     ])
       .then(([pageData, agentData]) => {
         if (!mounted) return;
-        setPages(pageData);
+        const facebookPages = pageData.filter((page) => page.platform === "facebook");
+        setPages(facebookPages);
         setTemplates(agentData);
-        if (!pageInternalId && pageData.length) setPageInternalId(String(pageData[0].id));
+        if (!pageInternalId && facebookPages.length) setPageInternalId(String(facebookPages[0].id));
       })
-      .catch(() => {
+      .catch((cause: unknown) => {
         if (!mounted) return;
         setPages([]);
         setTemplates([]);
+        setErr(cause instanceof Error ? cause.message : "Could not load Page connections.");
       })
       .finally(() => {
         if (!mounted) return;
@@ -170,7 +170,6 @@ export default function NewAgentPage() {
     setMaxLikesPerHour(Number(agent.max_likes_per_hour ?? 60));
     setPinEnabled(Boolean(agent.pin_enabled));
     setPinMinLikeCount(Number(agent.pin_min_like_count ?? 3));
-    setPinTopN(Number(agent.pin_top_n ?? 1));
 
     const g = (agent.guardrails || {}) as Record<string, unknown>;
     setPreviewMode(Boolean((g as { preview_mode?: unknown }).preview_mode ?? true));
@@ -189,7 +188,7 @@ export default function NewAgentPage() {
 
     const sched = (agent.posting_schedule || {}) as Record<string, unknown>;
     const typ = String(sched["type"] ?? "frequency");
-    const tz = String(sched["timezone"] ?? "America/New_York");
+    const tz = String(sched["timezone"] ?? "");
     setTimezone(tz);
     if (typ === "custom") {
       setScheduleType("custom");
@@ -243,18 +242,23 @@ export default function NewAgentPage() {
       community: mixCommunity,
       story: mixStory,
     };
+    if (Object.values(contentMix).every((weight) => weight === 0)) {
+      setErr("Set at least one content weight above zero.");
+      return;
+    }
+    const scheduleZone = timezone.trim() ? { timezone: timezone.trim() } : {};
 
     const postingSchedule =
       scheduleType === "custom"
         ? {
             type: "custom",
-            timezone,
+            ...scheduleZone,
             times: customTimes
               .split(",")
               .map((s) => s.trim())
               .filter(Boolean),
           }
-        : { type: "frequency", timezone, posts_per_day: postingFrequency };
+        : { type: "frequency", ...scheduleZone, posts_per_day: postingFrequency };
 
     setSubmitting(true);
     try {
@@ -272,11 +276,11 @@ export default function NewAgentPage() {
         posting_schedule: postingSchedule,
         hashtags_strategy: hashtagsStrategy,
         permanent_hashtags: permanentHashtags
-          .split(/[\\s,]+/g)
+          .split(/[\s,]+/g)
           .map((s) => s.trim())
           .filter(Boolean),
         hashtag_bank: hashtagBank
-          .split(/\\r?\\n/g)
+          .split(/\r?\n/g)
           .map((s) => s.trim())
           .filter(Boolean),
         hashtags_per_post: Number(hashtagsPerPost),
@@ -288,7 +292,7 @@ export default function NewAgentPage() {
         max_likes_per_hour: maxLikesPerHour,
         pin_enabled: pinEnabled,
         pin_min_like_count: pinMinLikeCount,
-        pin_top_n: pinTopN,
+        pin_top_n: 1,
         guardrails: {
           preview_mode: previewMode,
           forbidden_words: forbiddenWords
@@ -312,7 +316,7 @@ export default function NewAgentPage() {
         story_delay_seconds: Number(storyDelaySeconds),
         story_template: storyTemplate,
         recent_headlines_days: Number(recentHeadlinesDays),
-        status: "active",
+        status: "paused",
       });
 
       const agentId = (created as { id?: number }).id;
@@ -631,9 +635,6 @@ export default function NewAgentPage() {
                   />
                 </label>
               </div>
-              <div className="mt-2 text-[11px] text-white/55">
-                Group posting/sharing requires additional permissions/app review. Use the Groups probe endpoint to see the exact Graph error.
-              </div>
             </div>
 
             <div className="rounded-xl border border-white/10 bg-black/20 p-3">
@@ -711,6 +712,7 @@ export default function NewAgentPage() {
                   <input
                     value={timezone}
                     onChange={(e) => setTimezone(e.target.value)}
+                    placeholder="Use account timezone"
                     className="mt-1 w-full rounded-lg border border-white/10 bg-black/30 px-2 py-2 text-sm text-white outline-none"
                   />
                 </label>
@@ -825,15 +827,6 @@ export default function NewAgentPage() {
                     type="number"
                     value={pinMinLikeCount}
                     onChange={(e) => setPinMinLikeCount(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-sm text-white outline-none"
-                  />
-                </label>
-                <label className="text-xs text-white/60">
-                  Pin top N
-                  <input
-                    type="number"
-                    value={pinTopN}
-                    onChange={(e) => setPinTopN(Number(e.target.value))}
                     className="mt-1 w-full rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-sm text-white outline-none"
                   />
                 </label>

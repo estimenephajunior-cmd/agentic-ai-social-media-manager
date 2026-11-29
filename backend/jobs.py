@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
@@ -16,7 +17,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.models.agent import Agent
+from backend.models.comment import Comment
 from backend.models.operations import Job
+from backend.models.post import Post
 from backend.models.user import User
 
 MAX_PENDING = 20
@@ -30,6 +33,7 @@ IMAGE_KINDS = {"image", "media", "media_many", "veo_generate", "stability_remove
 
 def _schema(kind: str):
     from backend.api.schemas.browser import BrowserCaptureRequest
+    from backend.api.schemas.comment import SuggestReplyJobRequest
     from backend.api.schemas.content import ContentGenerateRequest
     from backend.api.schemas.image import ImageGenerateRequest
     from backend.api.schemas.stability import RemoveBackgroundRequest, ReplaceBgRelightStartRequest
@@ -38,6 +42,7 @@ def _schema(kind: str):
     from backend.media_engine.models import MediaGenerateRequest
     schemas = {
         "content": ContentGenerateRequest, "image": ImageGenerateRequest,
+        "reply_suggestion": SuggestReplyJobRequest,
         "media": MediaGenerateRequest, "media_many": MediaGenerateRequest,
         "browser": BrowserCaptureRequest, "vision": CaptionImageRequest,
         "video_understand": VideoUnderstandRequest, "veo_generate": VeoGenerateRequest,
@@ -60,6 +65,11 @@ def validate_payload(db: Session, user: User, kind: str, payload: dict) -> dict:
         # Do not include original inputs (which may contain inline media).
         raise HTTPException(422, [{"loc": e["loc"], "msg": e["msg"], "type": e["type"]} for e in exc.errors()]) from None
     clean = model.model_dump(mode="json")
+    if kind == 'reply_suggestion':
+        post_agent = db.query(Post.agent_id).select_from(Comment).join(Post, Post.id == Comment.post_id).join(Agent, Agent.id == Post.agent_id).filter(Comment.id == clean['comment_id'], Agent.user_id == user.id).first()
+        if not post_agent:
+            raise HTTPException(404, 'Comment not found')
+        clean['agent_id'] = post_agent[0]
     agent_id = clean.get("agent_id")
     if agent_id is not None:
         agent = db.query(Agent).filter(Agent.id == agent_id, Agent.user_id == user.id).one_or_none()
@@ -86,9 +96,9 @@ def validate_payload(db: Session, user: User, kind: str, payload: dict) -> dict:
     return clean
 
 
-def serialize_job(job: Job) -> dict:
+def serialize_job(job: Job, *, include_result: bool = True) -> dict:
     return {"id": job.id, "kind": job.kind, "status": job.status, "progress": job.progress,
-            "result": job.result, "error": job.error, "created_at": job.created_at,
+            "result": job.result if include_result else None, "error": job.error, "created_at": job.created_at,
             "started_at": job.started_at, "finished_at": job.finished_at}
 
 
@@ -144,12 +154,21 @@ def dispatch_job(job_id: str) -> bool:
 
 def _run(db: Session, user: User, job: Job) -> dict:
     payload = _schema(job.kind).model_validate(validate_payload(db, user, job.kind, job.payload))
-    if job.kind in {"image", "vision", "video_understand", "veo_generate", "stability_remove_background", "stability_relight"}:
-        from backend.security.quotas import reserve_generation
-        reserve_generation(user.id, "text" if job.kind in {"vision", "video_understand"} else "image")
+    from backend.security.quotas import generation_slot, reserve_generation
+    slot = generation_slot(user.id) if job.kind not in {'content', 'media', 'media_many', 'reply_suggestion'} else nullcontext()
+    with slot:
+        if job.kind in {"image", "vision", "video_understand", "veo_generate", "stability_remove_background", "stability_relight"}:
+            reserve_generation(user.id, "text" if job.kind in {"vision", "video_understand"} else "image")
+        return _execute_payload(db, job, payload)
+
+
+def _execute_payload(db: Session, job: Job, payload) -> dict:
     if job.kind == "content":
         from backend.api.routes.content import generate_content
         result = generate_content(payload, db)
+    elif job.kind == 'reply_suggestion':
+        from backend.api.routes.comments import suggest_reply
+        result = suggest_reply(payload.comment_id, db)
     elif job.kind == "media":
         from backend.api.routes.media import generate_media
         result = generate_media(payload, db)

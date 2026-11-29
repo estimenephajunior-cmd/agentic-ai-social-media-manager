@@ -10,7 +10,10 @@ MAX_MEDIA_BYTES = 24 * 1024 * 1024
 
 
 def private_key(url: str) -> str | None:
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise HTTPException(400, 'Invalid media URL') from None
     allowed_host = urlsplit(settings.public_base_url or '').netloc
     if parsed.scheme and parsed.netloc not in {allowed_host, 'localhost:8000', '127.0.0.1:8000', 'backend:8000'}:
         return None
@@ -23,8 +26,13 @@ def private_key(url: str) -> str | None:
     return key
 
 
-def check_media_owner(db, key: str, user_id: int):
-    match = re.search(r'(?:^|/)agent_(\d+)(?:/|$)', key)
+def check_media_owner(db, key: str | None, user_id: int):
+    if key is None:
+        raise HTTPException(404, 'Media not found')
+    account_match = re.match(r'user_(\d+)/misc/', key)
+    if account_match and int(account_match.group(1)) == user_id:
+        return
+    match = re.match(r'(?:screenshots/)?agent_(\d+)/', key)
     if not match:
         raise HTTPException(404, 'Media not found')
     agent = db.get(Agent, int(match.group(1)))

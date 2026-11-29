@@ -6,10 +6,11 @@ The account row serializes reservations across worker and API processes.
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from zoneinfo import ZoneInfo
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException, Request
 from backend.models.user import User
 from backend.models.operations import GenerationUsage, GenerationLease
 from config.settings import settings
+from backend.security.auth import require_user
 
 
 @contextmanager
@@ -53,3 +54,20 @@ def reserve_generation(user_id: int, kind: str, amount: int = 1) -> None:
         else:
             db.add(GenerationUsage(user_id=user_id, day=day, kind=kind, count=amount))
         db.commit()
+
+
+def guard_legacy_generation(request: Request, user: User = Depends(require_user)):
+    """Protect synchronous clients that have not switched to /jobs yet."""
+    if request.method != 'POST':
+        yield
+        return
+    path = request.url.path
+    kind = None
+    if path.startswith('/vision/') or path == '/video/understand':
+        kind = 'text'
+    elif path in {'/images/generate', '/video/veo/generate', '/stability/remove-background', '/stability/replace-background-and-relight/start'}:
+        kind = 'image'
+    with generation_slot(user.id):
+        if kind:
+            reserve_generation(user.id, kind)
+        yield

@@ -2,406 +2,177 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { type FormEvent, useState } from "react";
 
 import { TopBar } from "@/components/TopBar";
 import { apiPostJson } from "@/lib/api";
 
-type DiscoveredPage = {
-  page_id: string;
-  page_name?: string | null;
-};
+type DiscoveredPage = { page_id: string; page_name?: string | null };
+type ConnectedPage = { id: number; page_id: string; page_name?: string | null };
 
-type DiscoveredGroup = {
-  group_id: string;
-  group_name?: string | null;
-  privacy?: string | null;
-  administrator?: boolean | null;
-};
+function connectionError(cause: unknown, fallback: string, token: string) {
+  if (!(cause instanceof Error)) return fallback;
+  const payload = cause.message.match(/^API \d+: (.*)$/s)?.[1];
+  if (!payload) return fallback;
+  try {
+    const { detail } = JSON.parse(payload) as { detail?: unknown };
+    if (typeof detail !== "string") return fallback;
+    return token ? detail.replaceAll(token, "[hidden]").slice(0, 500) : detail.slice(0, 500);
+  } catch {
+    return fallback;
+  }
+}
 
 export default function ConnectPage() {
   const router = useRouter();
   const userId = Number(process.env.NEXT_PUBLIC_DEMO_USER_ID || 1);
-
   const [mode, setMode] = useState<"discover" | "manual">("discover");
-
   const [pageId, setPageId] = useState("");
-  const [token, setToken] = useState("");
   const [pageName, setPageName] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [warn, setWarn] = useState<string | null>(null);
-
+  const [pageToken, setPageToken] = useState("");
   const [userToken, setUserToken] = useState("");
-  const [discovering, setDiscovering] = useState(false);
-  const [discoveredPages, setDiscoveredPages] = useState<DiscoveredPage[]>([]);
-  const [discoveredGroups, setDiscoveredGroups] = useState<DiscoveredGroup[]>([]);
-  const [selectedPages, setSelectedPages] = useState<Record<string, boolean>>({});
-  const [selectedGroups, setSelectedGroups] = useState<Record<string, boolean>>({});
+  const [discovered, setDiscovered] = useState<DiscoveredPage[]>([]);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState<"discover" | "connect" | null>(null);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
 
-  async function submit() {
-    setErr(null);
-    setWarn(null);
-    if (!pageId.trim()) {
-      setErr("Facebook Page ID is required.");
-      return;
-    }
-    if (!token.trim()) {
-      setErr("Access Token is required.");
-      return;
-    }
+  function switchMode(next: typeof mode) {
+    setMode(next);
+    setError("");
+    setStatus("");
+    setUserToken("");
+    setPageToken("");
+    setDiscovered([]);
+    setSelected(new Set());
+  }
 
-    setSubmitting(true);
+  function openConnections() {
+    setPageToken("");
+    setUserToken("");
+    router.push("/pages");
+    router.refresh();
+  }
+
+  async function discover(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    setError("");
+    setStatus("");
+    setDiscovered([]);
+    setSelected(new Set());
+    setBusy("discover");
+    try {
+      const { pages } = await apiPostJson<{ pages: DiscoveredPage[] }>("/pages/facebook/discover", {
+        user_access_token: userToken.trim(),
+      });
+      setDiscovered(pages);
+      setStatus(pages.length ? `${pages.length} Facebook Pages found. Select the Pages you want to connect.` : "No managed Pages were returned. Check the token and Page permissions.");
+    } catch (cause) {
+      setError(connectionError(cause, "Page discovery failed. Check the token and Page permissions.", userToken.trim()));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function connectSelected() {
+    if (!selected.size || busy) return;
+    setError("");
+    setStatus("");
+    setBusy("connect");
+    try {
+      const { pages } = await apiPostJson<{ pages: ConnectedPage[] }>("/pages/facebook/connect-from-user-token", {
+        user_id: userId,
+        user_access_token: userToken.trim(),
+        page_ids: [...selected],
+      });
+      if (pages.length) openConnections();
+      else setError("Facebook did not return credentials for the selected Pages. Check the token and Page permissions.");
+    } catch (cause) {
+      setError(connectionError(cause, "Could not connect the selected Pages.", userToken.trim()));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function connectManual(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    setError("");
+    setBusy("connect");
     try {
       await apiPostJson("/pages/connect", {
         user_id: userId,
         platform: "facebook",
         page_id: pageId.trim(),
-        access_token: token.trim(),
+        access_token: pageToken.trim(),
         page_name: pageName.trim() || null,
       });
-      router.push("/pages");
-      router.refresh();
-    } catch (e: unknown) {
-      const msg =
-        e && typeof e === "object" && "message" in e
-          ? String((e as { message: unknown }).message)
-          : null;
-      setErr(msg || "Failed to connect page");
+      openConnections();
+    } catch (cause) {
+      setError(connectionError(cause, "Could not connect this Page.", pageToken.trim()));
     } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function discover() {
-    setErr(null);
-    setWarn(null);
-    if (!userToken.trim()) {
-      setErr("User Access Token is required to discover pages and groups.");
-      return;
-    }
-
-    setDiscovering(true);
-    try {
-      const tokenVal = userToken.trim();
-
-      const [pagesResult, groupsResult] = await Promise.allSettled([
-        apiPostJson<{ pages: DiscoveredPage[] }>("/pages/facebook/discover", {
-          user_access_token: tokenVal,
-        }),
-        apiPostJson<{ groups: DiscoveredGroup[] }>("/pages/facebook/discover-groups", {
-          user_access_token: tokenVal,
-        }),
-      ]);
-
-      const pagesOk = pagesResult.status === "fulfilled";
-      const groupsOk = groupsResult.status === "fulfilled";
-
-      if (!pagesOk && !groupsOk) {
-        const msg =
-          pagesResult.status === "rejected" && pagesResult.reason && typeof pagesResult.reason === "object" && "message" in pagesResult.reason
-            ? String((pagesResult.reason as { message: unknown }).message)
-            : null;
-        setErr(msg || "Failed to discover pages and groups");
-        return;
-      }
-
-      if (pagesOk) {
-        const pages = pagesResult.value.pages || [];
-        setDiscoveredPages(pages);
-        const next: Record<string, boolean> = {};
-        for (const p of pages) next[p.page_id] = true;
-        setSelectedPages(next);
-      } else {
-        setDiscoveredPages([]);
-        setSelectedPages({});
-      }
-
-      if (groupsOk) {
-        const groups = groupsResult.value.groups || [];
-        setDiscoveredGroups(groups);
-        const next: Record<string, boolean> = {};
-        for (const g of groups) next[g.group_id] = true;
-        setSelectedGroups(next);
-      } else {
-        setDiscoveredGroups([]);
-        setSelectedGroups({});
-      }
-
-      const warnings: string[] = [];
-      if (!pagesOk) warnings.push("Pages discovery failed (token may be missing `pages_show_list` or similar permissions).");
-      if (!groupsOk) warnings.push("Groups discovery failed (token may be missing `groups_access_member_info` or the API may not return groups for this user).");
-      if (warnings.length) setWarn(warnings.join(" "));
-    } catch (e: unknown) {
-      const msg =
-        e && typeof e === "object" && "message" in e
-          ? String((e as { message: unknown }).message)
-          : null;
-      setErr(msg || "Failed to discover pages and groups");
-    } finally {
-      setDiscovering(false);
-    }
-  }
-
-  async function connectSelected() {
-    setErr(null);
-    setWarn(null);
-    if (!userToken.trim()) {
-      setErr("User Access Token is required.");
-      return;
-    }
-
-    const pageIds = Object.entries(selectedPages)
-      .filter(([, v]) => v)
-      .map(([k]) => k);
-
-    const groupIds = Object.entries(selectedGroups)
-      .filter(([, v]) => v)
-      .map(([k]) => k);
-
-    if (pageIds.length === 0 && groupIds.length === 0) {
-      setErr("Select at least one page or group to connect.");
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      const tokenVal = userToken.trim();
-
-      if (pageIds.length) {
-        await apiPostJson("/pages/facebook/connect-from-user-token", {
-          user_id: userId,
-          user_access_token: tokenVal,
-          page_ids: pageIds,
-        });
-      }
-
-      if (groupIds.length) {
-        await apiPostJson("/pages/facebook/connect-groups-from-user-token", {
-          user_id: userId,
-          user_access_token: tokenVal,
-          group_ids: groupIds,
-        });
-      }
-      router.push("/pages");
-      router.refresh();
-    } catch (e: unknown) {
-      const msg =
-        e && typeof e === "object" && "message" in e
-          ? String((e as { message: unknown }).message)
-          : null;
-      setErr(msg || "Failed to connect pages/groups");
-    } finally {
-      setSubmitting(false);
+      setBusy(null);
     }
   }
 
   return (
-    <div className="space-y-7">
-      <TopBar
-        title="Connect Facebook Pages & Groups"
-        right={
-          <Link
-            href="/pages"
-            className="inline-flex items-center justify-center rounded-xl border border-white/10 bg-white/5 px-4 py-2 text-sm font-medium transition hover:bg-white/10"
-          >
-            Back
-          </Link>
-        }
-      />
-
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[420px_1fr]">
-        <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
-          <div className="flex items-center justify-between">
-            <div className="text-sm text-white/65">Connection Method</div>
-            <div className="inline-flex rounded-xl border border-white/10 bg-black/20 p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setMode("discover")}
-                className={[
-                  "rounded-lg px-3 py-1 transition",
-                  mode === "discover" ? "bg-white/10 text-white" : "text-white/65 hover:text-white",
-                ].join(" ")}
-              >
-                Discover Pages & Groups
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode("manual")}
-                className={[
-                  "rounded-lg px-3 py-1 transition",
-                  mode === "manual" ? "bg-white/10 text-white" : "text-white/65 hover:text-white",
-                ].join(" ")}
-              >
-                Manual
-              </button>
-            </div>
-          </div>
-
-          <div className="mt-4 space-y-3">
-            {mode === "discover" ? (
-              <>
-                <label className="block text-xs text-white/60">
-                  User Access Token
-                  <textarea
-                    value={userToken}
-                    onChange={(e) => setUserToken(e.target.value)}
-                    rows={4}
-                    className="mt-1 w-full resize-none rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-white outline-none focus:border-white/20"
-                    placeholder="EAAB..."
-                  />
-                </label>
-
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={discover}
-                    disabled={discovering}
-                    className={[
-                      "flex-1 rounded-xl px-4 py-2 text-sm font-medium transition",
-                      "border border-white/10 bg-white/5 hover:bg-white/10",
-                      discovering ? "opacity-70" : "",
-                    ].join(" ")}
-                  >
-                    {discovering ? "Fetching..." : "Fetch My Pages & Groups"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={connectSelected}
-                    disabled={submitting || (discoveredPages.length === 0 && discoveredGroups.length === 0)}
-                    className={[
-                      "flex-1 rounded-xl px-4 py-2 text-sm font-medium transition",
-                      "border border-white/10 bg-white/5 hover:bg-white/10",
-                      submitting || (discoveredPages.length === 0 && discoveredGroups.length === 0) ? "opacity-70" : "",
-                    ].join(" ")}
-                  >
-                    {submitting ? "Connecting..." : "Connect Selected"}
-                  </button>
-                </div>
-
-                {discoveredPages.length ? (
-                  <div className="rounded-xl border border-white/10 bg-black/20 p-3">
-                    <div className="text-xs text-white/60">Pages Found</div>
-                    <div className="mt-2 space-y-2">
-                      {discoveredPages.map((p) => (
-                        <label key={p.page_id} className="flex items-start gap-2 text-sm text-white/80">
-                          <input
-                            type="checkbox"
-                            checked={!!selectedPages[p.page_id]}
-                            onChange={(e) =>
-                              setSelectedPages((s) => ({
-                                ...s,
-                                [p.page_id]: e.target.checked,
-                              }))
-                            }
-                            className="mt-1 h-4 w-4 rounded border-white/20 bg-black/20"
-                          />
-                          <div className="min-w-0">
-                            <div className="truncate">{p.page_name || p.page_id}</div>
-                            <div className="truncate text-xs text-white/55">{p.page_id}</div>
-                          </div>
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
-
-                {discoveredGroups.length ? (
-                  <div className="rounded-xl border border-white/10 bg-black/20 p-3">
-                    <div className="text-xs text-white/60">Groups Found</div>
-                    <div className="mt-2 space-y-2">
-                      {discoveredGroups.map((g) => (
-                        <label key={g.group_id} className="flex items-start gap-2 text-sm text-white/80">
-                          <input
-                            type="checkbox"
-                            checked={!!selectedGroups[g.group_id]}
-                            onChange={(e) =>
-                              setSelectedGroups((s) => ({
-                                ...s,
-                                [g.group_id]: e.target.checked,
-                              }))
-                            }
-                            className="mt-1 h-4 w-4 rounded border-white/20 bg-black/20"
-                          />
-                          <div className="min-w-0">
-                            <div className="truncate">{g.group_name || g.group_id}</div>
-                            <div className="truncate text-xs text-white/55">
-                              {g.group_id}
-                              {g.privacy ? ` • ${g.privacy}` : ""}
-                              {g.administrator ? " • admin" : ""}
-                            </div>
-                          </div>
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
-              </>
-            ) : (
-              <>
-                <label className="block text-xs text-white/60">
-                  Facebook Page ID
-                  <input
-                    value={pageId}
-                    onChange={(e) => setPageId(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-white outline-none focus:border-white/20"
-                    placeholder="123456789012345"
-                  />
-                </label>
-                <label className="block text-xs text-white/60">
-                  Page Access Token
-                  <textarea
-                    value={token}
-                    onChange={(e) => setToken(e.target.value)}
-                    rows={4}
-                    className="mt-1 w-full resize-none rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-white outline-none focus:border-white/20"
-                    placeholder="EAAB..."
-                  />
-                </label>
-                <label className="block text-xs text-white/60">
-                  Page Name (optional)
-                  <input
-                    value={pageName}
-                    onChange={(e) => setPageName(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-white outline-none focus:border-white/20"
-                    placeholder="My Facebook Page"
-                  />
-                </label>
-
-                <button
-                  type="button"
-                  onClick={submit}
-                  disabled={submitting}
-                  className={[
-                    "w-full rounded-xl px-4 py-2 text-sm font-medium transition",
-                    "border border-white/10 bg-white/5 hover:bg-white/10",
-                    submitting ? "opacity-70" : "",
-                  ].join(" ")}
-                >
-                  {submitting ? "Connecting..." : "Connect Page"}
-                </button>
-              </>
-            )}
-
-            {warn ? <div className="text-xs text-amber-200">{warn}</div> : null}
-            {err ? <div className="text-xs text-rose-200">{err}</div> : null}
-          </div>
+    <div className="space-y-6">
+      <TopBar title="Connect Facebook Pages" right={<Link href="/pages" className="action">Back to connections</Link>} />
+      <div className="panel max-w-2xl space-y-5" aria-busy={busy !== null}>
+        <div className="flex flex-wrap gap-2" role="group" aria-label="Connection method">
+          <button type="button" className={`action ${mode === "discover" ? "action-primary" : ""}`} aria-pressed={mode === "discover"} disabled={!!busy} onClick={() => switchMode("discover")}>Discover Pages</button>
+          <button type="button" className={`action ${mode === "manual" ? "action-primary" : ""}`} aria-pressed={mode === "manual"} disabled={!!busy} onClick={() => switchMode("manual")}>Connect manually</button>
         </div>
-
-        <div className="rounded-2xl border border-white/10 bg-white/5 p-5">
-          <div className="text-sm text-white/65">Notes</div>
-          <div className="mt-4 space-y-3 text-sm text-white/70">
-            <div className="rounded-xl border border-white/10 bg-black/20 p-3">
-              Pages are connected using a Page ID plus a Page access token. Groups are connected
-              using a Group ID and the same user access token you paste here (there is no separate
-              Group access token).
-            </div>
-            <div className="rounded-xl border border-white/10 bg-black/20 p-3">
-              Group posting/sharing may require additional Meta permissions and app review. After connecting,
-              use the Groups probe endpoints to see the exact Graph API error for your token/app status.
-            </div>
-          </div>
-        </div>
+        {mode === "discover" ? (
+          <>
+            <form className="space-y-4" onSubmit={discover}>
+              <label className="block text-sm">
+                Facebook user access token
+                <input type="password" className="field mt-2" value={userToken} required maxLength={8192} autoComplete="off" spellCheck={false} disabled={!!busy} onChange={(event) => {
+                  setUserToken(event.target.value);
+                  setDiscovered([]);
+                  setSelected(new Set());
+                  setStatus("");
+                  setError("");
+                }} />
+              </label>
+              <button className="action" disabled={!!busy || !userToken.trim()}>{busy === "discover" ? "Fetching Pages…" : "Fetch my Pages"}</button>
+            </form>
+            {discovered.length ? (
+              <div className="space-y-4">
+                <fieldset className="space-y-2" disabled={!!busy}>
+                  <legend className="mb-2 text-sm font-medium">Managed Pages</legend>
+                  {discovered.map((page) => (
+                    <label key={page.page_id} className="flex min-h-11 items-center gap-3 rounded-lg border border-white/10 px-3 py-2 text-sm">
+                      <input type="checkbox" checked={selected.has(page.page_id)} onChange={(event) => {
+                        const checked = event.target.checked;
+                        setSelected((current) => {
+                          const next = new Set(current);
+                          if (checked) next.add(page.page_id);
+                          else next.delete(page.page_id);
+                          return next;
+                        });
+                      }} />
+                      <span className="min-w-0 break-words">{page.page_name || page.page_id}</span>
+                    </label>
+                  ))}
+                </fieldset>
+                <button type="button" className="action action-primary" disabled={!!busy || !selected.size} onClick={() => void connectSelected()}>{busy === "connect" ? "Connecting…" : "Connect selected Pages"}</button>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <form className="space-y-4" onSubmit={connectManual}>
+            <label className="block text-sm">Facebook Page ID<input className="field mt-2" value={pageId} onChange={(event) => setPageId(event.target.value.trim())} inputMode="numeric" pattern="[0-9]{1,32}" maxLength={32} required disabled={!!busy} /></label>
+            <label className="block text-sm">Page access token<input type="password" className="field mt-2" value={pageToken} onChange={(event) => setPageToken(event.target.value)} autoComplete="off" spellCheck={false} maxLength={8192} required disabled={!!busy} /></label>
+            <label className="block text-sm">Page name (optional)<input className="field mt-2" value={pageName} onChange={(event) => setPageName(event.target.value)} maxLength={255} disabled={!!busy} /></label>
+            <button className="action action-primary" disabled={!!busy || !pageId.trim() || !pageToken.trim()}>{busy === "connect" ? "Connecting…" : "Connect Page"}</button>
+          </form>
+        )}
+        {status ? <p role="status" className="text-sm text-white/65">{status}</p> : null}
+        {error ? <p role="alert" className="break-words text-sm text-rose-200">{error}</p> : null}
+        <p className="text-xs text-white/55">Reconnect a Page with a replacement access token to update its saved credentials.</p>
       </div>
     </div>
   );

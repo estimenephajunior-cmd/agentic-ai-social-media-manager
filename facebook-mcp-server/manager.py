@@ -37,7 +37,7 @@ class Manager:
         keywords = ["bad", "terrible", "awful", "hate", "dislike", "problem", "issue"]
         return [c for c in comments.get("data", []) if any(k in c.get("message", "").lower() for k in keywords)]
 
-    def get_number_of_comments(self, post_id: str) -> int:
+    def get_number_of_comments(self, post_id: str) -> int | dict[str, Any]:
         return self.api.get_comment_count(post_id)
 
     def get_number_of_likes(self, post_id: str) -> int:
@@ -109,10 +109,13 @@ class Manager:
     def schedule_post(self, message: str, publish_time: int) -> dict[str, Any]:
         return self.api.schedule_post(message, publish_time)
 
-    def get_page_fan_count(self) -> int:
+    def get_page_fan_count(self) -> int | dict[str, Any]:
         return self.api.get_page_fan_count()
 
-    def get_post_share_count(self, post_id: str) -> int:
+    def get_page_audience_counts(self) -> dict[str, Any]:
+        return self.api.get_page_audience_counts()
+
+    def get_post_share_count(self, post_id: str) -> int | dict[str, Any]:
         return self.api.get_post_share_count(post_id)
 
     def like_post(self, post_id: str) -> dict[str, Any]:

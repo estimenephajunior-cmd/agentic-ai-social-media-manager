@@ -4,15 +4,15 @@ The API, background workers, and Next.js dashboard share PostgreSQL, Redis, and 
 
 ## Configure and start with Docker
 
-1. Copy `.env.example` to `.env` and configure your AI provider keys. Generate a persistent token encryption key with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and set `TOKEN_ENCRYPTION_KEY`. Keep this key across restarts and back it up securely.
+1. Prepare private deployment settings as described in [Deployment](../docs/DEPLOYMENT.md). Configure your AI provider keys, a shared gateway secret, and a persistent Fernet key in `TOKEN_ENCRYPTION_KEY`. Keep the encryption key across restarts and back it up securely.
 2. Set `POSTGRES_PASSWORD` for a new deployment. If the password contains URI-reserved characters, configure an encoded database connection URL in Compose. Updating this setting does not change the password inside an existing PostgreSQL volume.
 3. Run `docker compose up --build -d`. Compose first waits for PostgreSQL and Redis, then runs the one-shot `migrate` service. The API and workers start only after migrations succeed. API/worker images receive `.env` at runtime; credentials are excluded from build context.
 4. Create the owner account: `docker compose exec backend python -m backend.security.manage_user --email owner@example.com`. Enter a strong password at the prompt. There is no default demo password.
-5. Open the dashboard at `http://localhost:3000`. For a local HTTP-only setup, explicitly configure `AUTH_COOKIE_SECURE=false`; public deployments must use HTTPS and secure cookies.
+5. Open the dashboard through the configured HTTPS gateway. For disposable local verification, use `docker-compose.verify.yml` through `scripts/verify-release.py`.
 
-The frontend talks to `http://backend:8000` on the internal Docker network through its same-origin proxy. Media previews default to `/api/backend` too, so remote browsers never need a container hostname or localhost API address. Set `NEXT_PUBLIC_API_BASE_URL` before building only to use a separate browser-reachable media origin. Browser CORS origins must match the configured dashboard origin.
+The frontend talks to `http://backend:8000` on the internal Docker network. Its same-origin proxy signs requests to the API. Private media previews use the same proxy and require the owner's session. Browser CORS origins must match the configured dashboard origin.
 
-PostgreSQL and Redis host ports bind to loopback. The API and dashboard ports are public to the host; place them behind HTTPS and appropriate network controls for deployment. Local media is kept in the shared `media_data` volume used by the API and every worker. Redis uses AOF persistence. Never remove production volumes as a routine upgrade step.
+PostgreSQL and Redis stay on the private Compose network. Local media is kept in the shared `media_data` volume. Redis uses AOF persistence. Back up PostgreSQL, media, and the encryption key before upgrades.
 
 Check `docker compose ps`, `docker compose logs migrate`, and `docker compose logs backend worker_scheduler` when diagnosing startup. `/health` is a minimal public readiness probe: it returns HTTP 503 when the database or broker is unavailable and never exposes connection URLs. Task heartbeats are shared in Redis and available through the authenticated orchestrator status endpoint.
 
@@ -22,7 +22,7 @@ Check `docker compose ps`, `docker compose logs migrate`, and `docker compose lo
 
 Back up the database and media before upgrading. Stop application services, run the migration service, then start the new API/workers together. Migration errors must be resolved before services start; incompatible existing duplicate platform IDs or generation keys deliberately fail their unique index migration instead of silently discarding data. The old `python -m backend.db.init_db` entry point delegates to the same migrations.
 
-Tokens from older plaintext installations require `python -m backend.security.migrate_tokens --encrypt-legacy` before autonomous tasks are resumed. Configure `TOKEN_ENCRYPTION_KEY` first. For key rotation, set the old key in the temporary process variable `PREVIOUS_TOKEN_ENCRYPTION_KEY` and the new target in `TOKEN_ENCRYPTION_KEY`, then run the same command. The migration is transactional and refuses undecryptable ciphertext. Keep the existing encryption key when upgrading without rotation; never replace it just to restart the app.
+Tokens from older plaintext installations require `python -m backend.security.migrate_tokens --encrypt-legacy` before autonomous tasks are resumed. Configure `TOKEN_ENCRYPTION_KEY` first. For rotation, set the old key in `PREVIOUS_TOKEN_ENCRYPTION_KEY` and the new key in `TOKEN_ENCRYPTION_KEY`, then run the same command. Rotation updates Page credentials and authenticator secrets in one transaction. Keep the existing encryption key when upgrading without rotation.
 
 When upgrading an existing installation, provision a password for the **existing owner's email** to retain its account ID and access to its Pages and Agents. Creating a new email creates a separate account with no access to the original account's data.
 
@@ -46,9 +46,9 @@ Queue routing is defined in `backend/workers/celery_app.py`; Compose runs dedica
 
 ## Facebook and media
 
-Connected Page access tokens are encrypted. Content review and approval happen in Content Studio and Scheduler. Local images can be uploaded as bytes through Graph API, so local development does not require exposing its media URLs publicly. Cross-container local uploads work through the shared media volume. S3-compatible storage is available with `MEDIA_STORAGE=s3` and the `S3_*` settings; its public/CDN object URLs must be reachable by Facebook.
+Connected Page access tokens are encrypted. Content review and approval happen in Content Studio and Scheduler. Facebook receives private media as direct Graph API uploads. Cross-container local uploads work through the shared media volume. S3-compatible storage is available with `MEDIA_STORAGE=s3` and the `S3_*` settings. Keep the bucket private. Review older object ACLs and saved public URLs separately before enabling production access.
 
-The comment pipeline classifies, suggests, and sends replies according to each agent's settings. Manual reply approval and ignored status are respected. Internal comment pinning is a dashboard highlight, not a promise to pin a comment on Facebook.
+The comment pipeline classifies, suggests, and sends replies according to each agent's settings. Criticism goes to review and spam is skipped. Interrupted reply attempts require checking the thread and reconciling it before a retry. Comment pinning in the dashboard highlights a comment internally.
 
 Posts interrupted during a send become `uncertain`. Check the Page in Facebook before manually reconciling them; they are never automatically resent because a lost response can still mean Facebook accepted the post. Generation/topic leases recover after 30 minutes; old workers cannot overwrite replacement reservations. Pause workers before token migration or account maintenance.
 
@@ -58,9 +58,11 @@ Outbound media and RSS downloads accept public HTTP/HTTPS destinations on standa
 
 Analytics collects Page followers, impressions, likes, comments, shares, and engagement. Sampling errors are logged rather than written as successful zero-valued snapshots. API routes require an authenticated account and scope data to that account.
 
+The Activity page shows delivery alerts and measured format recommendations. CSV exports are scoped to the account and use the latest analytics snapshot per post. The Account page manages timezone, generation budgets, credentials, two-step verification, and sessions. Generation jobs preserve queued requests across temporary broker outages. An interrupted paid request is marked failed for review rather than being submitted again.
+
 ## Verification
 
-Run the mocked regression suite with `python -m unittest discover -s backend/tests`. It uses temporary databases and fake provider clients. Frontend checks are `npm run lint` and `npx tsc --noEmit` in `frontend/web`.
+Run the mocked regression suite with an isolated `ENV_FILE`, `DATABASE_URL=sqlite:///:memory:`, `AUTO_MIGRATE=false`, and `CELERY_ALWAYS_EAGER=true`, then `python -m unittest discover -s backend/tests`. Frontend checks are `npm run lint`, `npx tsc --noEmit`, and `npm run build` in `frontend/web`. See [Release readiness](../docs/READINESS.md) for feature status.
 
 After building the frontend, `python -m backend.tests.browser_smoke` verifies protected navigation, browser sign-in, SSR session forwarding, tenant isolation, and sign-out using temporary SQLite fixtures. It starts isolated services on ports 8011 and 3011 with automation disabled and shuts them down afterward. Install Playwright Chromium or use the local Windows Edge installation; no Facebook/provider calls are made.
 

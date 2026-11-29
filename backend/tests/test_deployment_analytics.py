@@ -61,6 +61,16 @@ class DeploymentAnalyticsTests(TestCase):
         self.assertEqual(follower_growth_over_time(db=self.db, page_id=self.page.id, user_id=999), [])
         self.assertEqual(engagement_rate_per_post(db=self.db, user_id=999), [])
 
+    def test_followers_and_likes_stay_distinct_and_use_latest_sample(self):
+        now = datetime.now(timezone.utc).replace(hour=12)
+        self.db.add_all([
+            PageMetric(page_id=self.page.id, fan_count=12, followers_count=55, timestamp=now - timedelta(hours=1)),
+            PageMetric(page_id=self.page.id, fan_count=11, followers_count=54, timestamp=now),
+        ])
+        self.db.commit()
+        self.assertEqual(follower_growth_over_time(db=self.db, page_id=self.page.id)[0]['fan_count'], 11)
+        self.assertEqual(follower_growth_over_time(db=self.db, page_id=self.page.id, followers=True)[0]['followers_count'], 54)
+
     def test_reply_today_uses_reply_time_not_creation_time(self):
         now = datetime.now(timezone.utc)
         self.db.add(Comment(post_id=self.post.id, comment_id="old", content="question", reply_status="replied", created_at=now-timedelta(days=2), replied_at=now))
@@ -87,7 +97,8 @@ class DeploymentAnalyticsTests(TestCase):
         fake_engine.dialect.name = "postgresql"
         conn = fake_engine.begin.return_value.__enter__.return_value
         calls = []
-        conn.execute.side_effect = lambda stmt: calls.append(str(stmt))
+        conn.dialect.name = 'postgresql'
+        conn.execute.side_effect = lambda stmt, *args: calls.append(str(stmt))
         with patch.object(migrate, "engine", fake_engine), patch.object(Base.metadata, "create_all", side_effect=lambda **kwargs: calls.append("CREATE_BASE")):
             migrate.run_migrations()
         self.assertIn("pg_advisory_xact_lock", calls[0])
